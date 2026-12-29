@@ -106,8 +106,8 @@ GO`, true)
 }
 
 func TestRuleCatalogTotalAndManifestTools(t *testing.T) {
-	if got := len(Rules(defaultConfig().Rules)); got != 69 {
-		t.Fatalf("规则总数应为 69，实际 %d", got)
+if got := len(Rules(defaultConfig().Rules)); got != 72 {
+		t.Fatalf("规则总数应为 72，实际 %d", got)
 	}
 	raw, err := os.ReadFile(filepath.Join("..", "manifest.json"))
 	if err != nil {

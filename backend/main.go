@@ -374,6 +374,12 @@ func normalizeRules(rc RuleConfig, fallback RuleConfig) RuleConfig {
 	if rc.Thresholds.MaxStatements <= 0 {
 		rc.Thresholds.MaxStatements = fallback.Thresholds.MaxStatements
 	}
+if rc.Thresholds.DeepPageOffset <= 0 {
+		rc.Thresholds.DeepPageOffset = fallback.Thresholds.DeepPageOffset
+	}
+	if rc.Thresholds.InListSize <= 0 {
+		rc.Thresholds.InListSize = fallback.Thresholds.InListSize
+	}
 	if rc.Thresholds.PlanScanRows <= 0 {
 		rc.Thresholds.PlanScanRows = fallback.Thresholds.PlanScanRows
 	}
