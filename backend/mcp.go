@@ -41,12 +41,14 @@ func mcpTools() []mcpToolSpec {
 	return []mcpToolSpec{
 		{
 			Name: "sql_review", Access: "read", Title: "SQL 评审",
-			Description: "对 SQL 做静态规则评审，返回逐条 finding、风险分、质量分与 reviewId。支持 MySQL、SQLite、SQL Server/T-SQL、PostgreSQL；不连接数据库，不执行 SQL。评审后可调用 sql_review_result 或 sql_optimize。",
+			Description: "对 SQL 做静态规则评审，返回逐条 finding、风险分、质量分与 reviewId。支持 MySQL、SQLite、SQL Server/T-SQL、PostgreSQL；不连接数据库，不执行 SQL。可用 planArtifact 传入已捕获的 ShowPlan XML / EXPLAIN JSON / QUERY PLAN 做计划形态评审（只在内存解析）。评审后可调用 sql_review_result 或 sql_optimize。",
 			Schema: obj(map[string]any{
-				"sql":       propStr("待评审 SQL（DDL/DML 均可）"),
-				"file":      propStr("文件名，用于版本号解析与方言提示，可省略"),
-				"migration": propBool("按迁移脚本规则评审（命名/幂等类规则）"),
-				"dialect":   propStr("方言：auto / mysql / sqlite / sqlserver / postgres；省略则自动判定"),
+				"sql":          propStr("待评审 SQL（DDL/DML 均可）"),
+				"file":         propStr("文件名，用于版本号解析与方言提示，可省略"),
+				"migration":    propBool("按迁移脚本规则评审（命名/幂等类规则）"),
+				"dialect":      propStr("方言：auto / mysql / sqlite / sqlserver / postgres；省略则自动判定"),
+				"planArtifact": propStr("可选：执行计划制品原文（SQL Server ShowPlan XML / MySQL EXPLAIN FORMAT=JSON / MySQL 表格式 EXPLAIN / PostgreSQL EXPLAIN 文本 / SQLite EXPLAIN QUERY PLAN 文本）；只在内存解析，不执行 SQL"),
+				"planFormat":   propStr("可选：auto / xml / json / table / postgres / text / inferred；inferred 表示无制品时按 SQL 结构推断（无行数与成本）"),
 			}, "sql"),
 		},
 		{
@@ -287,7 +289,8 @@ func (p *plugin) dispatchTool(name string, args map[string]any) (any, *dbxplugin
 		}
 		migration, _ := args["migration"].(bool)
 		dialect := resolveDialect(NormalizeDialect(getStr("dialect")), sqlText, file)
-		opts := AnalyzeOptions{Migration: migration, Dialect: dialect, NoUseRequired: true}
+		opts := AnalyzeOptions{Migration: migration, Dialect: dialect, NoUseRequired: true,
+			PlanArtifact: getStr("planArtifact"), PlanFormat: getStr("planFormat")}
 		res := AnalyzeSQL(sqlText, file, cfg.Rules, opts)
 		res.withPractices()
 		appendAudit("review", file, res.Level, res.Score, len(res.Findings), "ai_tool")
@@ -342,6 +345,7 @@ func (p *plugin) dispatchTool(name string, args map[string]any) (any, *dbxplugin
 			"counts": r.Result.Counts, "metrics": r.Result.Metrics,
 			"findings": page, "total": len(all), "offset": offset, "limit": limit,
 			"hasMore": end < len(all), "note": r.Note,
+			"plan": r.Result.Plan, "planNote": r.Result.PlanNote,
 		}, nil
 
 	case "sql_optimize":
@@ -380,8 +384,10 @@ func (p *plugin) dispatchTool(name string, args map[string]any) (any, *dbxplugin
 		}
 		cfg := p.cfg()
 		model := BuildSchemaModel(files, NormalizeDialect(getStr("dialect")))
-		report := RunSchemaReview(model, cfg.Rules, true)
-		appendAudit("schema-review", files[0].Path, report.Grade, report.Score, len(report.Findings), "ai_tool")
+		sc := cfg.Schema
+		sc.Enabled = true
+		report := RunSchemaReview(model, cfg.Rules, sc)
+		appendAudit("schema-review", auditSubject(files), report.Grade, report.Score, len(report.Findings), "ai_tool")
 		return map[string]any{
 			"version": pluginVersion, "dialect": string(model.Dialect),
 			"architecture": report,

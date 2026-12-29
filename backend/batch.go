@@ -238,7 +238,7 @@ func (p *plugin) runBatch(id string, emitter *dbxpluginsdk.Emitter) (*BatchRepor
 			})
 		}
 		model := BuildSchemaModel(files, NormalizeDialect(sess.Dialect))
-		report.Architecture = RunSchemaReview(model, cfg.Rules, cfg.Schema.Enabled)
+		report.Architecture = RunSchemaReview(model, cfg.Rules, cfg.Schema)
 	}
 
 	p.batches.finish(id, report, results)
@@ -456,6 +456,18 @@ func exportArchitectureMarkdown(r *BatchReport) string {
 			fmt.Fprintf(&b, " · 未解析语句 %d", a.Stats.ParseErrors)
 		}
 		b.WriteString("\n\n")
+		if len(a.Truncated) > 0 {
+			ids := make([]string, 0, len(a.Truncated))
+			for id := range a.Truncated {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			parts := make([]string, 0, len(ids))
+			for _, id := range ids {
+				parts = append(parts, fmt.Sprintf("%s 另有 %d 条", id, a.Truncated[id]))
+			}
+			fmt.Fprintf(&b, "> 单规则最多列出 %d 条：%s。\n\n", architectureFindingsPerRule, strings.Join(parts, "，"))
+		}
 		if len(a.Findings) > 0 {
 			b.WriteString("## 问题清单\n\n")
 			for _, f := range a.Findings {

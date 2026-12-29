@@ -39,6 +39,9 @@ func newReviewID() string {
 }
 
 func (s *reviewStore) put(sqlText, file, note string, result *Result, opts AnalyzeOptions) *reviewRecord {
+	// 计划制品可能含内部对象名与完整语句，只在本次解析使用，不留在评审缓存里。
+	opts.PlanArtifact = ""
+	opts.PlanFormat = ""
 	r := &reviewRecord{ID: newReviewID(), SQL: sqlText, File: file, Note: note,
 		ReviewedAt: time.Now(), Result: result, Options: opts}
 	s.mu.Lock()

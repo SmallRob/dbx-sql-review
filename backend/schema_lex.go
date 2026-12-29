@@ -49,9 +49,57 @@ func extractFile(model *SchemaModel, path, raw string, d Dialect) {
 			extractComment(model, path, st.Line, toks, d)
 		case "RENAME":
 			extractRename(model, path, st.Line, toks)
+		case "DROP":
+			extractDrop(model, st.Line, toks)
 		case "SELECT", "WITH", "UPDATE", "DELETE", "INSERT", "REPLACE":
 			extractPredicates(model, path, st.Line, toks)
 		}
+	}
+}
+
+// extractDrop 处理语句级 DROP TABLE / DROP INDEX。
+// SQLite 与 PostgreSQL 的 DROP INDEX 是独立语句；DROP TABLE 后同名重建也是迁移脚本的常见写法。
+// 不移除的话，已删对象会继续留在 VDD 里参与规则判定（误报冗余索引、缺主键等）。
+func extractDrop(model *SchemaModel, line int, toks []Token) {
+	if len(toks) < 3 || toks[1].Kind != "word" {
+		return
+	}
+	kind := toks[1].Upper
+	i := 2
+	// 跳过对象类型之后的 IF EXISTS / CONCURRENTLY（DROP TABLE IF EXISTS t、DROP INDEX CONCURRENTLY IF EXISTS i）。
+	for i < len(toks) && toks[i].Kind == "word" &&
+		(toks[i].Upper == "IF" || toks[i].Upper == "EXISTS" || toks[i].Upper == "CONCURRENTLY") {
+		i++
+	}
+	switch kind {
+	case "TABLE":
+		for {
+			name, next := scanQualified(toks, i)
+			if key, _ := normalizeTableName(name); key != "" {
+				model.dropTable(key)
+			}
+			if name == "" || next >= len(toks) || toks[next].Kind != "op" || toks[next].Text != "," {
+				return
+			}
+			i = next + 1 // DROP TABLE a, b
+		}
+	case "INDEX", "KEY":
+		name, _ := scanQualified(toks, i)
+		name, _ = normalizeTableName(name)
+		if name == "" {
+			return
+		}
+		// MySQL 写作 DROP INDEX idx ON t；SQLite / PostgreSQL 不带表名，按索引名在任意表上找。
+		table := ""
+		for j := i; j < len(toks); j++ {
+			if toks[j].Kind == "word" && toks[j].Upper == "ON" {
+				if key, _ := normalizeTableName(firstIdent(toks, j+1)); key != "" {
+					table = key
+				}
+				break
+			}
+		}
+		model.dropIndex(table, name)
 	}
 }
 
@@ -111,7 +159,10 @@ func extractRename(model *SchemaModel, path string, line int, toks []Token) {
 func stmtKind(toks []Token) string {
 	skip := map[string]bool{"OR": true, "REPLACE": true, "TEMPORARY": true, "TEMP": true,
 		"UNIQUE": true, "FULLTEXT": true, "SPATIAL": true, "DEFINER": true,
-		"IF": true, "NOT": true, "EXISTS": true, "CONCURRENTLY": true, "ONLINE": true}
+		"IF": true, "NOT": true, "EXISTS": true, "CONCURRENTLY": true, "ONLINE": true,
+		// SQL Server 的 CREATE [NON]CLUSTERED INDEX：不跳过的话 stmtKind 会返回
+		// NONCLUSTERED，整条建索引语句被静默丢弃，随后误报「外键缺索引」。
+		"CLUSTERED": true, "NONCLUSTERED": true}
 	for i := 1; i < len(toks) && i < 9; i++ {
 		t := toks[i]
 		if t.Kind != "word" {
@@ -229,6 +280,7 @@ func extractCreateTable(model *SchemaModel, path string, line int, toks []Token,
 				extractColumnRef(model, key, col.Name, seg, path, line)
 			}
 		}
+		tbl.markPrimaryKeyColumns()
 		return
 	}
 	tbl := model.AddTable(key, qual, path, line)
@@ -247,12 +299,13 @@ func extractCreateTable(model *SchemaModel, path string, line int, toks []Token,
 		case "CONSTRAINT":
 			if hasWord(seg, "PRIMARY") {
 				tbl.PrimaryKey = append(tbl.PrimaryKey, identList(seg)...)
+				tbl.PrimaryKeyName = constraintName(seg, "PRIMARY")
 			}
 			if hasWord(seg, "FOREIGN") {
 				extractFKConstraint(model, tbl.Name, seg, path, line)
 			}
 		case "UNIQUE", "KEY", "INDEX", "FULLTEXT", "SPATIAL":
-			cols := identList(seg)
+			cols := cleanIndexColumns(identList(seg))
 			if len(cols) > 0 {
 				idx := IndexDef{Name: "", Table: tbl.Name, Columns: cols,
 					Unique: hu == "UNIQUE", Kind: kindToKind(hu), SourceFile: path, Line: line}
@@ -339,6 +392,9 @@ func extractCreateTable(model *SchemaModel, path string, line int, toks []Token,
 			tbl.Partitioned = true
 		}
 	}
+	// 表级 PRIMARY KEY(a, b) 不写列属性，这里统一补上，否则每张表都会
+	// 多出一条「主键列可空且无默认值」。
+	tbl.markPrimaryKeyColumns()
 }
 
 func hasWord(seg []Token, up string) bool {
@@ -348,6 +404,64 @@ func hasWord(seg []Token, up string) bool {
 		}
 	}
 	return false
+}
+
+// constraintName 取 CONSTRAINT <name> PRIMARY KEY 的约束名；没有名字时返回空。
+func constraintName(seg []Token, keyword string) string {
+	if i := indexOfWord(seg, keyword); i >= 0 {
+		return constraintNameOf(seg, i)
+	}
+	return ""
+}
+
+// constraintNameOf 取 kwIdx 处的 FOREIGN / PRIMARY KEY 所在约束的名字。两种写法里名字都紧挨 CONSTRAINT：
+// CREATE TABLE 内是 CONSTRAINT <name> FOREIGN KEY，ALTER … ADD 内是 ADD CONSTRAINT <name> FOREIGN KEY。
+func constraintNameOf(seg []Token, kwIdx int) string {
+	isName := func(t Token) bool { return t.Kind == "word" || t.Kind == "ident" }
+	for c := kwIdx - 1; c >= 0 && seg[c].Kind == "word"; c-- {
+		if seg[c].Upper != "CONSTRAINT" {
+			continue
+		}
+		if c+1 < kwIdx && isName(seg[c+1]) {
+			return seg[c+1].Text
+		}
+		if c >= 1 && isName(seg[c-1]) {
+			return seg[c-1].Text
+		}
+		return ""
+	}
+	return ""
+}
+
+// cleanIndexColumns 去掉被 identList 一并收进来的排序/排序规则修饰词
+// （a DESC, b → a, b）。不去掉的话，列位置会错位，最左前缀判定全部失真。
+func cleanIndexColumns(cols []string) []string {
+	modifiers := map[string]bool{"ASC": true, "DESC": true, "COLLATE": true, "NULLS": true,
+		"FIRST": true, "LAST": true, "USING": true, "BTREE": true, "HASH": true}
+	out := make([]string, 0, len(cols))
+	for _, c := range cols {
+		if !modifiers[strings.ToUpper(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// indexBuildOnline 判断一条独立建索引语句是否声明了在线/非阻塞方式；按方言取对应写法。
+// SQLite 没有可声明的在线选项，视为不适用。
+func indexBuildOnline(toks []Token, d Dialect) bool {
+	if d == DialectSQLite {
+		return true
+	}
+	up := upperTokens(toks)
+	switch d {
+	case DialectPostgreSQL:
+		return strings.Contains(up, " CONCURRENTLY ")
+	case DialectSQLServer:
+		return strings.Contains(up, " ONLINE ")
+	default:
+		return strings.Contains(up, " ALGORITHM ") || strings.Contains(up, " LOCK ")
+	}
 }
 
 func kindToKind(hu string) string {
@@ -384,20 +498,45 @@ func parseColumnSeg(seg []Token, path string, line int, d Dialect) ColumnDef {
 		col.RawType = typeWithArgs(seg, typeStart)
 		col.Type = col.RawType
 	}
-	for i, t := range seg {
+	// 属性扫描从第 2 个 token 开始：seg[0] 是列名，列名撞上关键字
+	// （例如叫 serial / comment 的列）不应被当成属性。
+	for i := 1; i < len(seg); i++ {
+		t := seg[i]
 		switch t.Upper {
 		case "NOT":
 			col.Nullable = false
 		case "NULL":
 			// 紧跟 NOT 已处理；单独 NULL 保持可空
+		case "PRIMARY":
+			// 主键列不可能为空，不标的话每张表都会多一条 ARCH013。
+			if i+1 < len(seg) && seg[i+1].Upper == "KEY" {
+				col.Nullable = false
+			}
 		case "AUTO_INCREMENT":
 			col.AutoIncrement = true
 		case "IDENTITY":
 			col.Identity = true
+		case "SERIAL", "BIGSERIAL", "SMALLSERIAL":
+			// PostgreSQL 的 *SERIAL 是「int + 序列 + NOT NULL」的语法糖。
+			col.AutoIncrement = true
 		case "DEFAULT":
-			col.Nullable = false
+			// 有默认值不等于 NOT NULL：置成非空会让 ARCH013 / ARCH029 误读可空性。
 			if i+1 < len(seg) {
 				col.Default = seg[i+1].Text
+			}
+		case "CHARACTER":
+			if i+1 < len(seg) && seg[i+1].Upper == "SET" {
+				if v := valueAfter(seg, i+1); v != "" {
+					col.Charset = strings.ToLower(v)
+				}
+			}
+		case "CHARSET":
+			if v := valueAfter(seg, i); v != "" {
+				col.Charset = strings.ToLower(v)
+			}
+		case "COLLATE", "COLLATION":
+			if v := valueAfter(seg, i); v != "" {
+				col.Collation = strings.ToLower(v)
 			}
 		case "COMMENT":
 			if i+1 < len(seg) && seg[i+1].Kind == "str" {
@@ -405,20 +544,8 @@ func parseColumnSeg(seg []Token, path string, line int, d Dialect) ColumnDef {
 			}
 		}
 	}
-	// 长度/精度粗略提取
-	if lp := typeLenPrec(col.RawType); lp != "" {
-		_ = lp
-	}
 	return col
 }
-
-// typeLenPrec 预留：从类型串里提取长度（当前规则不强制使用，保留接口）。
-func typeLenPrec(raw string) string {
-	return raw
-}
-
-// 被引用的方言分词函数，避免未使用告警。
-var _ = strings.TrimSpace
 
 func extractCreateIndex(model *SchemaModel, path string, line int, toks []Token, d Dialect) {
 	// CREATE [UNIQUE] INDEX name ON table (cols)
@@ -448,9 +575,12 @@ func extractCreateIndex(model *SchemaModel, path string, line int, toks []Token,
 		key, _ := normalizeTableName(tbl)
 		idx.Table = key
 	}
-	idx.Columns = identList(toks)
+	idx.Columns = cleanIndexColumns(identList(toks))
 	if len(idx.Columns) > 0 {
 		model.AddIndex(idx)
+		model.IndexBuilds = append(model.IndexBuilds, IndexBuild{
+			Table: idx.Table, Name: idx.Name, File: path, Line: line, Online: indexBuildOnline(toks, d),
+		})
 	}
 }
 
@@ -464,6 +594,15 @@ func nextIdent(toks []Token, from int) string {
 	return ""
 }
 
+func indexOfWord(toks []Token, up string) int {
+	for i, t := range toks {
+		if t.Kind == "word" && t.Upper == up {
+			return i
+		}
+	}
+	return -1
+}
+
 func extractFKConstraint(model *SchemaModel, fromTable string, seg []Token, path string, line int) {
 	// CONSTRAINT fk FOREIGN KEY (cols) REFERENCES other_table (cols) [ON DELETE ...]
 	ref := Reference{FromTable: fromTable, Kind: "FK", SourceFile: path, Line: line}
@@ -474,9 +613,24 @@ func extractFKConstraint(model *SchemaModel, fromTable string, seg []Token, path
 	refColBuf := []string{}
 	onDelete := ""
 	for i, t := range seg {
+		// 括号是 op 词元，Upper 为空，必须按 Kind/Text 判定；早先写在 t.Upper 的
+		// switch 里等于没有分支，REFERENCES 后的目标列一直没被记录。
+		if t.Kind == "op" {
+			switch t.Text {
+			case "(":
+				if inRefs {
+					collectRefs = true
+				}
+			case ")":
+				collectRefs = false
+			}
+			continue
+		}
 		switch t.Upper {
 		case "FOREIGN":
 			inCols = true
+			// CONSTRAINT <name> FOREIGN KEY …：记下约束名，DROP CONSTRAINT / DROP FOREIGN KEY 按名移除。
+			ref.Name = constraintNameOf(seg, i)
 		case "REFERENCES":
 			inCols = false
 			inRefs = true
@@ -487,25 +641,16 @@ func extractFKConstraint(model *SchemaModel, fromTable string, seg []Token, path
 			if i+2 < len(seg) && seg[i+1].Upper == "DELETE" {
 				onDelete = strings.ToLower(seg[i+2].Text)
 			}
-		case "(":
-			if inRefs {
-				collectRefs = true
+		}
+		if t.Kind == "word" || t.Kind == "ident" {
+			switch t.Upper {
+			case "KEY", "CONSTRAINT", "FOREIGN", "REFERENCES", "ON", "DELETE", "CASCADE", "RESTRICT", "SET", "NULL", "UPDATE":
+				continue
 			}
-			continue
-		case ")":
-			collectRefs = false
-			continue
-		default:
-			if t.Kind == "word" || t.Kind == "ident" {
-				switch t.Upper {
-				case "KEY", "CONSTRAINT", "FOREIGN", "REFERENCES", "ON", "DELETE", "CASCADE", "RESTRICT", "SET", "NULL", "UPDATE":
-					continue
-				}
-				if inCols {
-					colBuf = append(colBuf, strings.ToLower(t.Text))
-				} else if inRefs && collectRefs {
-					refColBuf = append(refColBuf, strings.ToLower(t.Text))
-				}
+			if inCols {
+				colBuf = append(colBuf, strings.ToLower(t.Text))
+			} else if inRefs && collectRefs {
+				refColBuf = append(refColBuf, strings.ToLower(t.Text))
 			}
 		}
 	}
@@ -515,6 +660,11 @@ func extractFKConstraint(model *SchemaModel, fromTable string, seg []Token, path
 	}
 	if len(refColBuf) > 0 {
 		ref.ToColumns = strings.Join(refColBuf, ",")
+	} else if ref.ToTable != "" {
+		// REFERENCES t 不带列清单时指向主键（MySQL/PG 同义）。
+		if tt := model.Tables[ref.ToTable]; tt != nil && len(tt.PrimaryKey) > 0 {
+			ref.ToColumns = strings.Join(tt.PrimaryKey, ",")
+		}
 	}
 	ref.OnDelete = onDelete
 	if ref.ToTable != "" {
@@ -555,6 +705,7 @@ func extractAlter(model *SchemaModel, path string, line int, toks []Token, d Dia
 		// ALTER 一张脚本内尚未 CREATE 的表：先占位，后续 CREATE 再补列。
 		tbl = model.AddTable(key, qual, path, line)
 	}
+	model.noteAlterTable(path, key)
 
 	u := " " + strings.ToUpper(joinText(toks)) + " "
 	segs := splitAlterActions(toks)
@@ -580,11 +731,18 @@ func extractAlter(model *SchemaModel, path string, line int, toks []Token, d Dia
 				}
 				if sub == "PRIMARY" {
 					tbl.PrimaryKey = append(tbl.PrimaryKey, identList(seg)...)
+					tbl.PrimaryKeyName = constraintName(seg, "PRIMARY")
+					tbl.markPrimaryKeyColumns()
 				}
 				if sub == "INDEX" || sub == "KEY" || sub == "UNIQUE" {
-					idx := IndexDef{Table: tbl.Name, Columns: identList(seg),
-						Unique: sub == "UNIQUE", SourceFile: path, Line: line}
+					// 索引名必须记下：没有名字，后续 DROP INDEX 就无法在 VDD 里定位到它。
+					idx := IndexDef{Name: strings.ToLower(alterIndexName(seg, 2)), Table: tbl.Name,
+						Columns: cleanIndexColumns(identList(seg)), Unique: sub == "UNIQUE", SourceFile: path, Line: line}
 					model.AddIndex(idx)
+					// 在线方式（ALGORITHM/LOCK）是 ALTER 的独立选项，不在本动作片段里，按整条语句判断。
+					model.IndexBuilds = append(model.IndexBuilds, IndexBuild{
+						Table: idx.Table, Name: idx.Name, File: path, Line: line, Online: indexBuildOnline(toks, d),
+					})
 				}
 			default:
 				// ADD <col_def>（省略 COLUMN 关键字）；排除 ADD CHECK 等非列动作
@@ -626,22 +784,51 @@ func extractAlter(model *SchemaModel, path string, line int, toks []Token, d Dia
 				col := parseColumnSeg(restAfter(seg, idx+1), path, line, d)
 				if col.Name != "" {
 					col.AddedByAlter = true
-					tbl.RenameColumn(oldName, col.Name)
+					model.renameColumnOf(tbl.Name, oldName, col.Name)
 					tbl.AddColumn(col)
 				}
 			}
 		case "RENAME":
-			// ALTER TABLE a RENAME TO b / RENAME AS b / RENAME a TO b
-			newKey, newQual := "", ""
-			for i, t := range seg {
-				if t.Kind == "word" && (t.Upper == "TO" || t.Upper == "AS") && i+1 < len(seg) {
-					if seg[i+1].Kind == "word" || seg[i+1].Kind == "ident" {
-						newKey, newQual = normalizeTableName(seg[i+1].Text)
-					}
+			// RENAME TO x / RENAME AS x / RENAME x 才是改表名；
+			// RENAME [COLUMN] a TO b 改列名，RENAME [INDEX|KEY] a TO b 改索引名。
+			// 旧实现把后两种也当成改表名：RENAME COLUMN status TO state 会让表 orders 消失、凭空多出表 state。
+			from, obj := 1, "table"
+			switch nextWord(seg, 1) {
+			case "COLUMN":
+				from, obj = 2, "column"
+			case "INDEX", "KEY":
+				from, obj = 2, "index"
+			default:
+				// Oracle 写法：RENAME old_col TO new_col（省略 COLUMN）。
+				if len(seg) > 2 && (seg[1].Kind == "word" || seg[1].Kind == "ident") && seg[2].Kind == "word" && seg[2].Upper == "TO" {
+					obj = "column"
 				}
 			}
-			if newKey != "" && newKey != key {
-				model.renameTable(key, newKey, newQual)
+			if obj != "table" {
+				if len(seg) <= from {
+					break
+				}
+				oldName := seg[from].Text
+				if newName, ok := renameTarget(seg, from+1); ok {
+					if obj == "column" {
+						// 旧列不在 VDD（比如由未能解析的语句加入）时不做任何事，不能退回成改表名。
+						model.renameColumnOf(tbl.Name, oldName, newName)
+					} else {
+						model.renameIndexOf(tbl.Name, oldName, newName)
+					}
+				}
+				break
+			}
+			if newName, ok := renameTarget(seg, 1); ok {
+				newKey, newQual := normalizeTableName(newName)
+				if newKey != "" && newKey != key {
+					model.renameTable(key, newKey, newQual)
+				}
+			} else if len(seg) == 2 && (seg[1].Kind == "word" || seg[1].Kind == "ident") {
+				// PostgreSQL：ALTER TABLE a RENAME b
+				if newKey, newQual := normalizeTableName(seg[1].Text); newKey != "" && newKey != key {
+					model.renameTable(key, newKey, newQual)
+				}
 			}
 		case "ALTER":
 			// ALTER COLUMN x {SET DEFAULT v | DROP DEFAULT | SET NOT NULL | DROP NOT NULL}：
@@ -675,25 +862,73 @@ func extractAlter(model *SchemaModel, path string, line int, toks []Token, d Dia
 				}
 			}
 		case "DROP":
-			// DROP COLUMN / DROP INDEX / DROP PK：从模型移除（静态近似）
+			// DROP COLUMN / DROP INDEX|KEY / DROP FOREIGN KEY / DROP CONSTRAINT / DROP PRIMARY KEY：
+			// 从 VDD 移除被删对象。不移除的话，已删索引会继续触发 ARCH017/019，已删外键继续触发 ARCH020/025。
 			sub := nextWord(seg, 1)
-			if sub == "COLUMN" && len(seg) > 2 {
-				dropCol(tbl, seg[2].Text)
+			// PostgreSQL 支持 DROP CONSTRAINT IF EXISTS，定位名字时跳过 IF EXISTS。
+			nameAt := func(from int) int {
+				if from+1 < len(seg) && seg[from].Kind == "word" && seg[from].Upper == "IF" && seg[from+1].Upper == "EXISTS" {
+					return from + 2
+				}
+				return from
+			}
+			switch {
+			case sub == "COLUMN":
+				if i := nameAt(2); i < len(seg) {
+					model.dropColumn(tbl.Name, seg[i].Text)
+				}
+			case sub == "INDEX" || sub == "KEY":
+				if i := nameAt(2); i < len(seg) {
+					model.dropIndex(tbl.Name, seg[i].Text)
+				}
+			case sub == "FOREIGN" && nextWord(seg, 2) == "KEY": // DROP FOREIGN KEY <name>
+				if i := nameAt(3); i < len(seg) {
+					model.dropConstraint(tbl.Name, seg[i].Text)
+				}
+			case sub == "CONSTRAINT":
+				if i := nameAt(2); i < len(seg) {
+					model.dropConstraint(tbl.Name, seg[i].Text)
+				}
+			case sub == "PRIMARY" && nextWord(seg, 2) == "KEY":
+				tbl.PrimaryKey, tbl.PrimaryKeyName = nil, ""
 			}
 		}
 	}
 	_ = u
 }
 
-func dropCol(tbl *TableDef, name string) {
-	key := strings.ToLower(name)
-	out := tbl.Columns[:0]
-	for _, c := range tbl.Columns {
-		if strings.ToLower(c.Name) != key {
-			out = append(out, c)
+// renameTarget 取 from 之后第一个 TO/AS 后面的标识符（RENAME … TO <new>）。
+func renameTarget(seg []Token, from int) (string, bool) {
+	for i := from; i+1 < len(seg); i++ {
+		if seg[i].Kind == "word" && (seg[i].Upper == "TO" || seg[i].Upper == "AS") &&
+			(seg[i+1].Kind == "word" || seg[i+1].Kind == "ident") {
+			return seg[i+1].Text, true
 		}
 	}
-	tbl.Columns = out
+	return "", false
+}
+
+// alterIndexName 取 ADD [UNIQUE] INDEX|KEY <name> (…) 的索引名；没写名字时返回空。
+func alterIndexName(seg []Token, from int) string {
+	paren := len(seg)
+	for i, t := range seg {
+		if t.Kind == "op" && t.Text == "(" {
+			paren = i
+			break
+		}
+	}
+	for j := paren - 1; j >= from; j-- {
+		t := seg[j]
+		if (t.Kind != "word" && t.Kind != "ident") || t.Upper == "ADD" || t.Upper == "CONSTRAINT" {
+			break
+		}
+		switch t.Upper {
+		case "INDEX", "KEY", "UNIQUE", "USING", "BTREE", "HASH", "VISIBLE", "INVISIBLE":
+			continue
+		}
+		return t.Text
+	}
+	return ""
 }
 
 // splitAlterActions 按顶层逗号切分 ALTER 的多个动作。
@@ -816,95 +1051,359 @@ var aliasStopWords = map[string]bool{
 	"LEFT": true, "RIGHT": true, "INNER": true, "OUTER": true, "CROSS": true,
 	"FULL": true, "SET": true, "LIMIT": true, "HAVING": true, "UNION": true,
 	"USING": true, "SELECT": true, "WHEN": true, "AS": true,
+	"NATURAL": true, "STRAIGHT_JOIN": true, "LATERAL": true, "PARTITION": true,
+	"TABLESAMPLE": true, "USE": true, "IGNORE": true, "FORCE": true, "WITH": true,
+	"WINDOW": true, "OFFSET": true, "FETCH": true, "FOR": true, "RETURNING": true,
+	"EXCEPT": true, "INTERSECT": true, "INDEXED": true, "NOT": true,
 }
 
-// extractPredicates 从 SELECT/DML 收集 WHERE/JOIN/ORDER BY 引用的列。
-// 表归属解析 FROM/JOIN 的别名映射：`FROM orders o … o.status` 归还到 orders，
-// 避免把别名当表名产生假 ARCH023。
+// predParenKeywords：<keyword> ( … 中的左括号不是函数调用。
+var predParenKeywords = map[string]bool{
+	"IN": true, "EXISTS": true, "VALUES": true, "USING": true, "ON": true, "AND": true,
+	"OR": true, "NOT": true, "WHERE": true, "AS": true, "SELECT": true, "FROM": true,
+	"JOIN": true, "ALL": true, "ANY": true, "SOME": true, "THEN": true, "ELSE": true,
+	"WHEN": true, "BY": true, "UNION": true, "INTERSECT": true, "EXCEPT": true, "ROW": true,
+	"RETURNING": true, "OVER": true, "WINDOW": true, "LATERAL": true, "TABLE": true, "DISTINCT": true,
+	"AT": true, "CASE": true, "BETWEEN": true, "LIKE": true, "ILIKE": true,
+}
+
+// predNonColumnWords：即使紧挨比较运算符也不是列的词（字面量、伪列、运算符关键字）。
+var predNonColumnWords = map[string]bool{
+	"NULL": true, "TRUE": true, "FALSE": true, "UNKNOWN": true, "DEFAULT": true,
+	"AND": true, "OR": true, "NOT": true, "IS": true, "IN": true, "LIKE": true, "ILIKE": true,
+	"RLIKE": true, "REGEXP": true, "BETWEEN": true, "EXISTS": true, "THEN": true, "ELSE": true,
+	"END": true, "WHEN": true, "ASC": true, "DESC": true, "COLLATE": true, "ESCAPE": true,
+	"UNION": true, "INTERSECT": true, "EXCEPT": true, "ALL": true, "ANY": true, "SOME": true,
+	"DISTINCT": true, "XOR": true, "SELECT": true, "FROM": true, "WHERE": true, "ON": true,
+	"BY": true, "USING": true, "JOIN": true,
+	"CURRENT_TIMESTAMP": true, "CURRENT_DATE": true, "CURRENT_TIME": true, "CURRENT_USER": true,
+	"LOCALTIME": true, "LOCALTIMESTAMP": true, "NOW": true, "SYSDATE": true, "TODAY": true,
+	"CURDATE": true, "CURTIME": true,
+}
+
+// predParen 是一个未闭合括号的归类：分组括号 / 函数调用 / 子查询。
+type predParen struct {
+	kind  string // group / func / sub
+	fn    string // kind == func 时的函数名
+	scope bool   // 关闭时需要弹出作用域（括号内是 SELECT 子查询）
+}
+
+// predScope 是一层查询作用域（语句本身或一个子查询）的表、别名与当前子句。
+type predScope struct {
+	tables  []string          // 本层 FROM/JOIN/UPDATE 引用的表 key
+	aliases map[string]string // 别名(小写) -> 表 key
+	region  string            // where / join / order / ""；子查询结束后随作用域恢复
+}
+
+// extractPredicates 从 SELECT/DML 收集 WHERE/JOIN/ORDER BY 引用的列，供 ARCH021/022/023 判定索引能否用于定位。
+//
+// 列的归属：alias.col / table.col 经本层及外层的别名映射归还到真实表；未限定列在能唯一确定
+// 所属表（该表在 VDD 中且确有此列）时才归属，避免把表名、关键字、字面量误当列。
+//
+// 旧实现跳过括号内的全部 token，并丢弃未限定列，导致三类最常见的谓词完全不可见：
+// 函数包裹列 DATE(o.created_at) = …、括号分组 (o.status = 1)、子查询内条件；
+// 以及迁移脚本里最常见的 UPDATE/DELETE … WHERE status = 1。
 func extractPredicates(model *SchemaModel, path string, line int, toks []Token) {
-	alias := map[string]string{} // alias(lower) -> table key(lower)
-	resolveTable := func(q string) string {
-		if tk, ok := alias[strings.ToLower(q)]; ok {
-			return tk
+	model.stmtSeq++
+	seq := model.stmtSeq
+
+	scopes := []*predScope{{aliases: map[string]string{}}}
+	parens := []predParen{}
+	cur := func() *predScope { return scopes[len(scopes)-1] }
+	innerParen := func() *predParen {
+		if len(parens) == 0 {
+			return nil
 		}
-		return strings.ToLower(q)
+		return &parens[len(parens)-1]
 	}
-	region := "" // where / join / order
-	depth := 0
-	for i, t := range toks {
+	knownTable := func(table string) bool {
+		_, ok := model.Tables[table]
+		return ok
+	}
+	resolveTable := func(q string) string {
+		k := strings.ToLower(q)
+		for s := len(scopes) - 1; s >= 0; s-- {
+			if tk, ok := scopes[s].aliases[k]; ok {
+				return tk
+			}
+		}
+		return k
+	}
+	// 未限定列由内向外找唯一拥有该列的表：子查询里引用外层列（相关子查询）也能归还到外层表。
+	unqualifiedTable := func(col string) string {
+		for s := len(scopes) - 1; s >= 0; s-- {
+			found := ""
+			for _, tk := range scopes[s].tables {
+				if t := model.Tables[tk]; t != nil && t.Column(col) != nil {
+					if found != "" {
+						return "" // 多张表都有该列，词法上无法判定
+					}
+					found = tk
+				}
+			}
+			if found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+	// register 在 i 处登记 FROM/JOIN/UPDATE 的表及其别名。
+	register := func(i int) {
+		name, j := scanQualified(toks, i)
+		key, _ := normalizeTableName(name)
+		if key == "" {
+			return
+		}
+		s := cur()
+		if !columnInList(s.tables, key) {
+			s.tables = append(s.tables, key)
+		}
+		if j < len(toks) && toks[j].Kind == "word" && toks[j].Upper == "AS" {
+			j++
+		}
+		if j < len(toks) && (toks[j].Kind == "word" || toks[j].Kind == "ident") && !aliasStopWords[toks[j].Upper] {
+			s.aliases[strings.ToLower(toks[j].Text)] = key
+		}
+	}
+
+	for i := range toks {
+		t := toks[i]
 		if t.Kind == "op" {
 			switch t.Text {
 			case "(":
-				depth++
+				kind, fn := "group", ""
+				if i > 0 && (toks[i-1].Kind == "word" || toks[i-1].Kind == "ident") && !predParenKeywords[toks[i-1].Upper] {
+					kind, fn = "func", toks[i-1].Upper
+				}
+				parens = append(parens, predParen{kind: kind, fn: fn})
 			case ")":
-				if depth > 0 {
-					depth--
-				}
-			}
-			continue
-		}
-		if depth != 0 {
-			continue
-		}
-		if t.Kind != "word" {
-			continue
-		}
-		// 别名登记：FROM/JOIN <qualified> [AS] <alias>
-		if t.Upper == "FROM" || t.Upper == "JOIN" {
-			if name, j := scanQualified(toks, i+1); name != "" {
-				if j < len(toks) && toks[j].Kind == "word" && toks[j].Upper == "AS" {
-					j++
-				}
-				if j < len(toks) && (toks[j].Kind == "word" || toks[j].Kind == "ident") && !aliasStopWords[toks[j].Upper] {
-					tk, _ := normalizeTableName(name)
-					if tk != "" {
-						alias[strings.ToLower(toks[j].Text)] = tk
+				if len(parens) > 0 {
+					top := parens[len(parens)-1]
+					parens = parens[:len(parens)-1]
+					if top.scope && len(scopes) > 1 {
+						scopes = scopes[:len(scopes)-1]
 					}
 				}
 			}
+			continue
 		}
-		switch t.Upper {
-		case "WHERE":
-			region = "where"
-		case "JOIN", "INNER", "LEFT", "RIGHT", "FULL":
-			if t.Upper == "JOIN" || t.Upper == "INNER" {
-				region = "join"
+		if t.Kind != "word" && t.Kind != "ident" {
+			continue
+		}
+		up := t.Upper
+		// 括号内出现 SELECT：这个括号是子查询，另起一层作用域（UNION 的后续 SELECT 复用同一层）。
+		if up == "SELECT" && t.Kind == "word" && len(parens) > 0 {
+			top := &parens[len(parens)-1]
+			if top.kind != "sub" {
+				top.kind, top.scope = "sub", true
+				scopes = append(scopes, &predScope{aliases: map[string]string{}})
 			}
-		case "ORDER":
-			region = "order"
-		case "GROUP", "HAVING", "LIMIT", "UNION":
-			region = ""
-		}
-		if region == "" {
 			continue
 		}
-		// 列引用：col 或 alias.col（跳过关键字/字面量/参数）
-		if t.Upper == "WHERE" || t.Upper == "JOIN" || t.Upper == "ORDER" || t.Upper == "ON" ||
-			t.Upper == "AND" || t.Upper == "OR" || t.Upper == "BY" || t.Upper == "IN" ||
-			t.Upper == "LIKE" || t.Upper == "IS" || t.Upper == "NOT" || t.Upper == "NULL" ||
-			t.Upper == "BETWEEN" || t.Upper == "AS" || t.Upper == "SELECT" {
+		if in := innerParen(); in != nil && in.kind == "func" {
+			// 函数实参里的列：只有 WHERE/JOIN 里才记录，并标上函数名（普通索引无法用于定位）。
+			s := cur()
+			if s.region != "where" && s.region != "join" {
+				continue
+			}
+			if nextIs(toks, i, "(") || nextIs(toks, i, "str") || nextIs(toks, i, ".") ||
+				(t.Kind == "word" && predNonColumnWords[up]) || precededByParam(toks, i) {
+				continue
+			}
+			table := ""
+			if i >= 2 && toks[i-1].Kind == "op" && toks[i-1].Text == "." {
+				table = resolveTable(toks[i-2].Text)
+				if !knownTable(table) {
+					continue
+				}
+			} else if table = unqualifiedTable(t.Text); table == "" {
+				continue
+			}
+			model.Predicates = append(model.Predicates, PredicateUsage{
+				Table: table, Column: strings.ToLower(t.Text),
+				Where: s.region == "where", Join: s.region == "join",
+				Func: in.fn, Stmt: seq,
+			})
 			continue
 		}
-		// 限定符本身（alias./table. 的前半段）不是列，跳过
-		if i+1 < len(toks) && toks[i+1].Kind == "op" && toks[i+1].Text == "." {
+		if t.Kind == "word" {
+			switch up {
+			case "WHERE":
+				cur().region = "where"
+				continue
+			case "ORDER":
+				cur().region = "order"
+				continue
+			case "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "SET", "VALUES",
+				"RETURNING", "QUALIFY", "FETCH", "INTO":
+				cur().region = ""
+				continue
+			case "UPDATE":
+				if i == 0 {
+					j := 1
+					for j < len(toks) && toks[j].Kind == "word" &&
+						(toks[j].Upper == "LOW_PRIORITY" || toks[j].Upper == "IGNORE" || toks[j].Upper == "ONLY") {
+						j++
+					}
+					register(j)
+				}
+				cur().region = "" // FOR UPDATE / ON DUPLICATE KEY UPDATE 之后不再是过滤条件
+				continue
+			case "FROM":
+				cur().region = ""
+				register(i + 1)
+				continue
+			case "JOIN", "STRAIGHT_JOIN":
+				cur().region = "join"
+				register(i + 1)
+				continue
+			case "ON":
+				if cur().region == "" {
+					cur().region = "join"
+				}
+				continue
+			}
+		}
+		s := cur()
+		if s.region == "" {
 			continue
 		}
-		if t.Kind == "var" || t.Kind == "num" || t.Kind == "str" {
+		// 限定符（alias. / table. 的前半段）不是列。
+		if nextIs(toks, i, ".") {
+			continue
+		}
+		if t.Kind == "word" && predNonColumnWords[up] {
 			continue
 		}
 		col := strings.ToLower(t.Text)
 		table := ""
-		if i > 0 && toks[i-1].Kind == "op" && toks[i-1].Text == "." {
-			if i-2 >= 0 {
-				table = resolveTable(toks[i-2].Text)
+		if i >= 2 && toks[i-1].Kind == "op" && toks[i-1].Text == "." {
+			table = resolveTable(toks[i-2].Text)
+			if !knownTable(table) {
+				continue // 别名没登记或表不在批次内：无法判定归属，不冒充
+			}
+		} else {
+			table = unqualifiedTable(col)
+			if table == "" {
+				continue
 			}
 		}
-		if col == "" {
-			continue
+		op := "order"
+		if s.region != "order" {
+			// 过滤/连接条件：列必须紧挨比较运算符或 LIKE/IN/IS/BETWEEN，否则多半是表名、别名或表达式碎片。
+			op = predOperator(toks, i)
+			if op == "" {
+				continue
+			}
 		}
 		model.Predicates = append(model.Predicates, PredicateUsage{
 			Table: table, Column: col,
-			Where: region == "where", Join: region == "join", Order: region == "order",
+			Where: s.region == "where", Join: s.region == "join", Order: s.region == "order",
+			Op: op, Stmt: seq,
 		})
 	}
+}
+
+func nextIs(toks []Token, i int, kindOrText string) bool {
+	if i+1 >= len(toks) {
+		return false
+	}
+	return toks[i+1].Kind == kindOrText || (toks[i+1].Kind == "op" && toks[i+1].Text == kindOrText)
+}
+
+// precededByParam：:name / @name / $1 这类参数占位符后面的名字不是列。
+func precededByParam(toks []Token, i int) bool {
+	return i > 0 && toks[i-1].Kind == "op" && (toks[i-1].Text == ":" || toks[i-1].Text == "@")
+}
+
+// nextMeaningful 返回 i 之后第一个参与比较的 token 下标，跳过 PostgreSQL 的 ::type 造型。
+func nextMeaningful(toks []Token, i int) int {
+	j := i + 1
+	if j+1 < len(toks) && toks[j].Kind == "op" && toks[j].Text == ":" && toks[j+1].Kind == "op" && toks[j+1].Text == ":" {
+		j += 2
+		if j < len(toks) && (toks[j].Kind == "word" || toks[j].Kind == "ident") {
+			j++
+		}
+		if j < len(toks) && toks[j].Kind == "op" && toks[j].Text == "(" {
+			depth := 0
+			for ; j < len(toks); j++ {
+				if toks[j].Kind != "op" {
+					continue
+				}
+				switch toks[j].Text {
+				case "(":
+					depth++
+				case ")":
+					depth--
+					if depth == 0 {
+						return j + 1
+					}
+				}
+			}
+		}
+	}
+	return j
+}
+
+func predCompareOp(tk Token) (string, bool) {
+	if tk.Kind != "op" {
+		return "", false
+	}
+	switch tk.Text {
+	case "=":
+		return "=", true
+	case "<>", "!=":
+		return "<>", true
+	case "<", ">", "<=", ">=":
+		return tk.Text, true
+	}
+	return "", false
+}
+
+// predOperator 判断 toks[i] 处的列是否处在谓词位置，并返回谓词形态；不是谓词返回空。
+// 先看列右侧的运算符，再看左侧（常量在左的写法：5 <= col、a.id = o.id）。
+func predOperator(toks []Token, i int) string {
+	if j := nextMeaningful(toks, i); j < len(toks) {
+		if op, ok := predCompareOp(toks[j]); ok {
+			return op
+		}
+		if toks[j].Kind == "word" {
+			switch toks[j].Upper {
+			case "LIKE", "ILIKE", "RLIKE", "REGEXP", "SIMILAR":
+				return "like"
+			case "IN":
+				return "in"
+			case "BETWEEN":
+				return "between"
+			case "IS":
+				return "is"
+			case "NOT":
+				if j+1 < len(toks) && toks[j+1].Kind == "word" {
+					switch toks[j+1].Upper {
+					case "LIKE", "ILIKE", "RLIKE", "REGEXP":
+						return "like"
+					case "IN":
+						return "in"
+					case "BETWEEN":
+						return "between"
+					}
+				}
+			}
+		}
+	}
+	if i > 0 {
+		if op, ok := predCompareOp(toks[prevMeaningful(toks, i)]); ok {
+			return op
+		}
+	}
+	return ""
+}
+
+// prevMeaningful 返回 i 之前第一个参与比较的 token 下标，跳过列名前的限定符（alias.col）。
+func prevMeaningful(toks []Token, i int) int {
+	j := i - 1
+	if j >= 0 && toks[j].Kind == "op" && toks[j].Text == "." {
+		j -= 2
+	}
+	return j
 }

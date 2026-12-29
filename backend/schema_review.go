@@ -37,7 +37,7 @@ var schemaRuleCatalog = []SchemaRuleMeta{
 	{"ARCH009", "标识符过长 / 使用保留字", "schema", "medium", "表/列名控制长度并避开方言保留字，必要时加业务前缀。", nil},
 
 	// ---- 列与类型（C）
-	{"ARCH010", "同名逻辑列跨表类型不一致", "schema", "high", "统一关联键/逻辑列类型；先确认是否业务故意，否则按 BIGINT 等一致类型收敛。", []string{"BP-GEN-001"}},
+	{"ARCH010", "关联列跨表类型/排序规则不一致", "schema", "high", "统一关联键类型与排序规则；先确认是否业务故意，否则按 BIGINT 等一致类型收敛。", []string{"BP-GEN-001"}},
 	{"ARCH011", "金额使用浮点类型", "schema", "high", "金额/配额改用 DECIMAL(p,2) 或以最小货币单位存储的 BIGINT。", []string{"BP-GEN-012"}},
 	{"ARCH012", "大字段/TEXT 出现在高频查询列", "schema", "low", "TEXT/BLOB/JSON 等大字段拆到扩展表，避免拖慢主表查询与放大回表。", nil},
 	{"ARCH013", "可空列无默认值", "schema", "info", "为可空列补显式默认值，避免历史数据与新写入语义不一致。", []string{"BP-GEN-015"}},
@@ -126,6 +126,8 @@ type ArchitectureReport struct {
 	Indexes     []IndexDef        `json:"indexes"`
 	Suggestions []SchemaSuggest   `json:"suggestions"`
 	Stats       ArchitectureStats `json:"stats"`
+	// Truncated 是被单规则上限截掉的条数（规则 → 另有几条），空表示没有截断。
+	Truncated map[string]int `json:"truncated,omitempty"`
 }
 
 // schemaReviewConfig 是架构评审的可调开关与阈值。
@@ -136,8 +138,19 @@ type schemaReviewConfig struct {
 	Severity      map[string]string
 }
 
-func loadSchemaConfig(cfg RuleConfig, enabled bool) schemaReviewConfig {
-	out := schemaReviewConfig{Enabled: enabled, WideTableCols: 50, Disabled: map[string]bool{}, Severity: cfg.Severity}
+// wideTableColumnsDefault 是 ARCH007 宽表列数阈值的默认值。
+const wideTableColumnsDefault = 50
+
+// architectureFindingsPerRule 是单条架构规则最多保留的发现项数量，
+// 超出部分计入报告的 truncated 统计而不是静默丢弃。
+const architectureFindingsPerRule = 50
+
+func loadSchemaConfig(cfg RuleConfig, schema SchemaConfig) schemaReviewConfig {
+	wide := schema.WideTableCols
+	if wide <= 0 {
+		wide = wideTableColumnsDefault
+	}
+	out := schemaReviewConfig{Enabled: schema.Enabled, WideTableCols: wide, Disabled: map[string]bool{}, Severity: cfg.Severity}
 	for _, d := range cfg.Disabled {
 		out.Disabled[strings.ToUpper(strings.TrimSpace(d))] = true
 	}
@@ -145,19 +158,19 @@ func loadSchemaConfig(cfg RuleConfig, enabled bool) schemaReviewConfig {
 }
 
 // RunSchemaReview 在 VDD 上跑全部架构规则，产出独立评分的报告。
-// enabled 来自配置 schema.enabled：批量链路跟随开关；schema/review 与 MCP
-// sql_schema_review 属显式调用，恒为 true。
-func RunSchemaReview(model *SchemaModel, cfg RuleConfig, enabled bool) *ArchitectureReport {
-	sc := loadSchemaConfig(cfg, enabled)
+// schema 是架构评审子配置：批量链路跟随 config.schema（开关 + 宽表阈值）；
+// schema/review 与 MCP sql_schema_review 属显式调用，调用方传 Enabled: true。
+func RunSchemaReview(model *SchemaModel, cfg RuleConfig, schema SchemaConfig) *ArchitectureReport {
+	sc := loadSchemaConfig(cfg, schema)
 	eng := &schemaEngine{model: model, cfg: sc, findings: []SchemaFinding{}}
 
 	if sc.Enabled {
 		eng.runRules()
 	}
-	eng.dedupeAndCap(50)
+	eng.dedupeAndCap(architectureFindingsPerRule)
 	sortFindings(eng.findings)
 
-	report := &ArchitectureReport{Findings: eng.findings}
+	report := &ArchitectureReport{Findings: eng.findings, Truncated: eng.truncated}
 	report.Score, report.Grade, report.GradeLabel = scoreSchema(eng.findings)
 	report.Tables = modelTableList(model)
 	report.Indexes = model.Indexes
@@ -179,6 +192,10 @@ type schemaEngine struct {
 	model    *SchemaModel
 	cfg      schemaReviewConfig
 	findings []SchemaFinding
+	// truncated 记录被单规则上限截掉的条数（规则 → 条数）。
+	truncated map[string]int
+	// hot 是 ARCH023 已判定「高频过滤但用不上索引」的表列，ARCH026 不再重复建议。
+	hot map[string]bool
 }
 
 func (e *schemaEngine) add(ruleID, msg, advice string, tables, files []string, ev map[string]any) {
@@ -207,6 +224,8 @@ func (e *schemaEngine) runRules() {
 	e.checkIndexes()
 	e.checkRelations()
 	e.checkMigration()
+	e.checkIndexBuilds()
+	e.checkMultiTableAlterFile()
 }
 
 // ---------------- 表设计 ARCH001–009
@@ -214,7 +233,7 @@ func (e *schemaEngine) runRules() {
 func (e *schemaEngine) checkTables() {
 	wide := e.cfg.WideTableCols
 	if wide <= 0 {
-		wide = 50
+		wide = wideTableColumnsDefault
 	}
 	for name, t := range e.model.Tables {
 		files := []string{t.SourceFile}
@@ -252,7 +271,8 @@ func (e *schemaEngine) checkTables() {
 				map[string]any{"table": name, "columns": len(t.Columns), "threshold": wide})
 		}
 
-		if !snakeCase(name) {
+		// 表名 key 已统一转小写，判定必须用建表原文，否则本规则恒不命中。
+		if raw := bareTable(t.QualifiedName); raw != "" && !snakeCase(raw) {
 			e.add("ARCH008", fmt.Sprintf("表名 %s 不符合 snake_case", t.QualifiedName),
 				schemaRuleIndex["ARCH008"].Advice, []string{name}, files,
 				map[string]any{"table": name})
@@ -356,20 +376,24 @@ func (e *schemaEngine) checkPKType(name string, t *TableDef, files []string) {
 			continue
 		}
 		typ := strings.ToLower(strings.ReplaceAll(c.Type, " ", ""))
-		ok := false
-		switch e.model.Dialect {
-		case DialectMySQL:
-			ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int") ||
-				strings.HasPrefix(typ, "smallint") || strings.HasPrefix(typ, "tinyint") ||
-				strings.HasPrefix(typ, "mediumint")
-		case DialectPostgreSQL:
-			ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int") ||
-				c.Identity || strings.Contains(strings.ToLower(c.Default), "sequence")
-		case DialectSQLServer:
-			ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int") ||
-				strings.HasPrefix(typ, "smallint")
-		case DialectSQLite:
-			ok = strings.HasPrefix(typ, "integer") || strings.HasPrefix(typ, "int")
+		// 自增列 / 序列 / *SERIAL 本身就是有序整数：BIGSERIAL 的类型名既不是
+		// bigint 也不是 int，不认这条路会误报「非有序整型」。
+		ok := c.AutoIncrement || c.Identity || strings.Contains(typ, "serial") ||
+			strings.Contains(strings.ToLower(c.Default), "sequence")
+		if !ok {
+			switch e.model.Dialect {
+			case DialectMySQL:
+				ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int") ||
+					strings.HasPrefix(typ, "smallint") || strings.HasPrefix(typ, "tinyint") ||
+					strings.HasPrefix(typ, "mediumint")
+			case DialectPostgreSQL:
+				ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int")
+			case DialectSQLServer:
+				ok = strings.HasPrefix(typ, "bigint") || strings.HasPrefix(typ, "int") ||
+					strings.HasPrefix(typ, "smallint")
+			case DialectSQLite:
+				ok = strings.HasPrefix(typ, "integer") || strings.HasPrefix(typ, "int")
+			}
 		}
 		if !ok {
 			e.add("ARCH002", fmt.Sprintf("表 %s 主键 %s 类型为 %s（非有序整型）", t.QualifiedName, c.Name, c.Type),
@@ -431,6 +455,57 @@ func (e *schemaEngine) checkColumns() {
 				schemaRuleIndex["ARCH010"].Advice, tables, files,
 				map[string]any{"column": col, "usages": colUsageMap(uses)})
 		}
+	}
+
+	// ARCH010（外键两端）：外键列与主键列常常不同名（orders.customer_id → customers.id），
+	// 只比同名列会漏掉隐式转换最主要的来源；排序规则/字符集不一致同样会让
+	// MySQL 用不上索引，因此两端都有明确取值时才比较，缺失不猜。
+	for _, ref := range e.model.Refs {
+		if ref.Kind != "FK" {
+			continue
+		}
+		ft, tt := e.model.Tables[ref.FromTable], e.model.Tables[ref.ToTable]
+		if ft == nil || tt == nil {
+			continue
+		}
+		fromCols, toCols := splitRefCols(ref.FromColumns), splitRefCols(ref.ToColumns)
+		if len(fromCols) == 0 || len(fromCols) != len(toCols) {
+			continue
+		}
+		var pairs []colUsage
+		var files, tables []string
+		mismatch := false
+		for i := range fromCols {
+			if strings.EqualFold(fromCols[i], toCols[i]) {
+				continue // 同名对已由上面的同名列判定覆盖，避免重复报
+			}
+			fc, tc := ft.Column(fromCols[i]), tt.Column(toCols[i])
+			if fc == nil || tc == nil {
+				continue
+			}
+			fu := colUsage{table: ft.Name, col: *fc, file: ft.SourceFile, line: fc.Line}
+			tu := colUsage{table: tt.Name, col: *tc, file: tt.SourceFile, line: tc.Line}
+			pairs = append(pairs, fu, tu)
+			files = append(files, ft.SourceFile, tt.SourceFile)
+			tables = append(tables, ft.Name, tt.Name)
+			if columnTypeNormalize(fc.Type) != columnTypeNormalize(tc.Type) {
+				mismatch = true
+			}
+			if cs1, cs2 := ft.effectiveCharset(fc), tt.effectiveCharset(tc); cs1 != "" && cs2 != "" && cs1 != cs2 {
+				mismatch = true
+			}
+			if co1, co2 := ft.effectiveCollation(fc), tt.effectiveCollation(tc); co1 != "" && co2 != "" && co1 != co2 {
+				mismatch = true
+			}
+		}
+		if !mismatch || len(pairs) == 0 {
+			continue
+		}
+		e.add("ARCH010", fmt.Sprintf("外键 %s(%s) → %s(%s) 两端类型/排序规则不一致：%s",
+			ft.Name, strings.Join(fromCols, ","), tt.Name, strings.Join(toCols, ","),
+			describeFKPairUsages(pairs, e.model)),
+			schemaRuleIndex["ARCH010"].Advice, tables, files,
+			map[string]any{"fk": ref.Name, "pairs": fkPairMap(pairs, e.model)})
 	}
 
 	for name, t := range e.model.Tables {
@@ -496,6 +571,59 @@ func colUsageMap(uses []colUsage) []map[string]string {
 		out = append(out, map[string]string{"table": u.table, "column": u.col.Name, "type": u.col.Type, "file": u.file})
 	}
 	return out
+}
+
+// splitRefCols 拆外键定义里的列清单。
+func splitRefCols(csv string) []string {
+	parts := strings.Split(csv, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.ToLower(strings.TrimSpace(p)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// fkPairUsage 带上表级默认字符集/排序规则的生效值：列没显式声明时，
+// 实际取值来自表定义，只看列级字段会把不一致漏掉。
+func fkPairUsage(m *SchemaModel, u colUsage) map[string]string {
+	out := map[string]string{"table": u.table, "column": u.col.Name, "type": u.col.Type, "file": u.file}
+	t := m.Tables[u.table]
+	if t == nil {
+		return out
+	}
+	c := t.Column(u.col.Name)
+	if c == nil {
+		return out
+	}
+	if cs := t.effectiveCharset(c); cs != "" {
+		out["charset"] = cs
+	}
+	if co := t.effectiveCollation(c); co != "" {
+		out["collation"] = co
+	}
+	return out
+}
+
+func fkPairMap(uses []colUsage, m *SchemaModel) []map[string]string {
+	out := make([]map[string]string, 0, len(uses))
+	for _, u := range uses {
+		out = append(out, fkPairUsage(m, u))
+	}
+	return out
+}
+
+func describeFKPairUsages(uses []colUsage, m *SchemaModel) string {
+	parts := make([]string, 0, len(uses))
+	for _, u := range uses {
+		s := fmt.Sprintf("%s.%s %s", u.table, u.col.Name, u.col.Type)
+		if ev := fkPairUsage(m, u); ev["charset"] != "" || ev["collation"] != "" {
+			s += " [" + ev["charset"] + "/" + ev["collation"] + "]"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "，")
 }
 
 func isMoneyColumn(name string) bool {
@@ -595,13 +723,17 @@ func (e *schemaEngine) checkIndexes() {
 		}
 	}
 
-	// ARCH020：外键/引用列无索引（多列外键按「全部列被同一索引覆盖」近似 MySQL
-	// 最左前缀要求）
+	// ARCH020：外键/引用列无索引。InnoDB 要求外键列按声明顺序作为某个索引的最左前缀；
+	// PostgreSQL / SQL Server / SQLite 的引用完整性检查对全部外键列做等值匹配，同一索引覆盖即可。
 	for _, ref := range e.model.Refs {
 		if ref.Kind != "FK" || ref.FromColumns == "" {
 			continue
 		}
-		if !fkIndexCovered(e.model.Indexes, ref.FromTable, ref.FromColumns) {
+		covered := fkIndexCovered(e.model.servingIndexes(ref.FromTable), ref.FromTable, ref.FromColumns)
+		if e.model.Dialect == DialectMySQL {
+			covered = fkColumnsAreIndexPrefix(e.model.servingIndexes(ref.FromTable), ref.FromTable, ref.FromColumns)
+		}
+		if !covered {
 			e.add("ARCH020", fmt.Sprintf("外键列 %s.%s 缺少索引", ref.FromTable, ref.FromColumns),
 				schemaRuleIndex["ARCH020"].Advice, []string{ref.FromTable}, []string{ref.SourceFile},
 				map[string]any{"table": ref.FromTable, "column": ref.FromColumns})
@@ -634,15 +766,59 @@ func lowSelectivityCol(col string) bool {
 	return false
 }
 
-func indexCovers(idxs []IndexDef, table, col string) bool {
+// indexHasColumn 判断某张表上是否有索引包含该列（不看列位置）。
+func indexHasColumn(idxs []IndexDef, table, col string) bool {
 	for _, idx := range idxs {
-		if !strings.EqualFold(idx.Table, table) {
+		if strings.EqualFold(idx.Table, table) && columnInList(idx.Columns, col) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexLeading 判断某张表上是否有「可用于定位」的索引以该列为第一列。
+// 复合索引 (a, b) 只对 a 有效：b 单独做过滤条件时用不上它（最左前缀）。
+func indexLeading(idxs []IndexDef, table, col string) bool {
+	for _, idx := range idxs {
+		if strings.EqualFold(idx.Table, table) && len(idx.Columns) > 0 && strings.EqualFold(idx.Columns[0], col) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexSeekable 判断索引类型能否用于等值/范围定位（全文与空间索引不能）。
+func indexSeekable(idx IndexDef) bool {
+	return idx.Kind != "FULLTEXT" && idx.Kind != "SPATIAL"
+}
+
+// predicateServed 判断一条谓词能否用上索引：该列在某个索引的第 k 位，
+// 且同一条语句里对索引前 k 位（按顺序）都有未被函数包裹的等值条件。
+// 例如索引 (a, b)：WHERE a = ? AND b = ? 用得上，WHERE b = ? 用不上。
+func predicateServed(idxs []IndexDef, p PredicateUsage, eq func(table, col string, stmt int) bool) bool {
+	for _, idx := range idxs {
+		if !strings.EqualFold(idx.Table, p.Table) || !indexSeekable(idx) {
 			continue
 		}
-		for _, c := range idx.Columns {
-			if strings.EqualFold(c, col) {
-				return true
+		pos := -1
+		for i, c := range idx.Columns {
+			if strings.EqualFold(c, p.Column) {
+				pos = i
+				break
 			}
+		}
+		if pos < 0 {
+			continue
+		}
+		ok := true
+		for i := 0; i < pos; i++ {
+			if !eq(p.Table, idx.Columns[i], p.Stmt) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
 		}
 	}
 	return false
@@ -656,7 +832,7 @@ func fkIndexCovered(idxs []IndexDef, table, colsCSV string) bool {
 		}
 		ok := true
 		for _, c := range strings.Split(colsCSV, ",") {
-			if !indexCovers([]IndexDef{idx}, table, strings.TrimSpace(c)) {
+			if !indexHasColumn([]IndexDef{idx}, table, strings.TrimSpace(c)) {
 				ok = false
 				break
 			}
@@ -668,46 +844,297 @@ func fkIndexCovered(idxs []IndexDef, table, colsCSV string) bool {
 	return false
 }
 
-func indexNameConvention(name, table string) bool {
-	if strings.HasPrefix(name, "idx_") || strings.HasPrefix(name, "uk_") || strings.HasPrefix(name, "uq_") {
-		return true
+// fkColumnsAreIndexPrefix 按 InnoDB 的要求判断外键列是否按声明顺序构成某个索引的最左前缀。
+func fkColumnsAreIndexPrefix(idxs []IndexDef, table, colsCSV string) bool {
+	cols := strings.Split(colsCSV, ",")
+	for _, idx := range idxs {
+		if !strings.EqualFold(idx.Table, table) || len(idx.Columns) < len(cols) {
+			continue
+		}
+		ok := true
+		for i, c := range cols {
+			if !strings.EqualFold(strings.TrimSpace(c), idx.Columns[i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
 	}
-	// 保留系统生成名等宽松场景：只对明显反例（纯中文/过长）提示，这里默认通过。
-	return true
+	return false
 }
 
+// indexNameConvention 判断索引名是否符合可辨识的命名约定：带约定前缀，
+// 或名字里含表名（orders_idx_status 一类）。系统生成名不参与判定。
+func indexNameConvention(name, table string) bool {
+	low := strings.ToLower(name)
+	if low == "" || low == "primary" {
+		return true
+	}
+	// 数据库自己生成的名字（InnoDB 外键索引、SQL Server 自动约束名、SQLite 内部索引）
+	// 不由开发者命名，报出来只是噪声。
+	if strings.HasPrefix(low, "sqlite_autoindex") || strings.HasPrefix(low, "ibfk_") ||
+		strings.HasPrefix(low, "sys_") || strings.Contains(low, "__") {
+		return true
+	}
+	for _, p := range []string{"idx_", "ix_", "uk_", "uq_", "fk_", "pk_", "i_"} {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	for _, mid := range []string{"_idx_", "_ix_", "_uk_", "_uq_", "_fk_", "_key_", "_index_"} {
+		if strings.Contains(low, mid) {
+			return true
+		}
+	}
+	// 名字里按整段出现表名也算成体系（orders_idx_status / idx_status_orders）。
+	if t := strings.ToLower(table); t != "" && len(t) > 1 {
+		if strings.HasPrefix(low, t) || strings.HasSuffix(low, t) ||
+			strings.Contains(low, t+"_") || strings.Contains(low, "_"+t) {
+			return true
+		}
+	}
+	return false
+}
+
+// equalityIndex 汇总「同一条语句里对某表某列的等值条件」，供最左前缀判定。
+func (e *schemaEngine) equalityIndex() func(table, col string, stmt int) bool {
+	eq := map[string]bool{}
+	for _, p := range e.model.Predicates {
+		if p.Func == "" && (p.Where || p.Join) && (p.Op == "=" || p.Op == "in") {
+			eq[fmt.Sprintf("%s\x00%s\x00%d", strings.ToLower(p.Table), strings.ToLower(p.Column), p.Stmt)] = true
+		}
+	}
+	return func(table, col string, stmt int) bool {
+		return eq[fmt.Sprintf("%s\x00%s\x00%d", strings.ToLower(table), strings.ToLower(col), stmt)]
+	}
+}
+
+// checkPredicateCoverage 实现 ARCH021（函数包裹索引列）、ARCH022（复合索引顺序）与 ARCH023（谓词覆盖缺口）。
+// 三条规则共用同一份谓词清单，且都按「索引能否用于定位」判定，而不是「列是否出现在某个索引里」。
 func (e *schemaEngine) checkPredicateCoverage() {
 	if len(e.model.Predicates) == 0 {
 		return
 	}
-	// 汇总每张表上被过滤/连接的列频次。
-	colFreq := map[string]map[string]int{} // table -> col -> count
+	eq := e.equalityIndex()
+
+	// ARCH021：索引首列在 WHERE/JOIN 中被函数包裹，普通索引无法用于定位。
+	seenFn := map[string]bool{}
 	for _, p := range e.model.Predicates {
-		if p.Table == "" {
-			continue // 动态/无法确定表名的引用跳过，避免误报
-		}
-		// 别名限定（FROM orders o … WHERE o.status）会把别名当表名收集进来；
-		// 别名不在 VDD 表集合里，直接跳过，避免对不存在的表报 ARCH023。
-		if _, ok := e.model.Tables[p.Table]; !ok {
+		if p.Func == "" || (!p.Where && !p.Join) || !e.tableExists(p.Table) {
 			continue
 		}
-		if colFreq[p.Table] == nil {
-			colFreq[p.Table] = map[string]int{}
+		k := p.Table + "\x00" + p.Column
+		if seenFn[k] || !indexSeekableOn(e.model.servingIndexes(p.Table), p.Table, p.Column) {
+			continue
 		}
-		colFreq[p.Table][p.Column]++
+		seenFn[k] = true
+		e.add("ARCH021", fmt.Sprintf("表 %s 的索引列 %s 在过滤条件中被 %s() 包裹，普通索引无法用于定位", p.Table, p.Column, p.Func),
+			schemaRuleIndex["ARCH021"].Advice, []string{p.Table}, nil,
+			map[string]any{"table": p.Table, "column": p.Column, "function": p.Func})
 	}
-	for table, cols := range colFreq {
-		for col, n := range cols {
-			if n < 2 {
+
+	// ARCH023：高频过滤/连接列用不上任何索引。
+	type usage struct {
+		hits     int
+		unserved PredicateUsage // 第一条用不上索引的普通谓词
+		plainN   int            // 用不上索引的普通谓词次数
+		fnN      int            // 用不上索引、且被函数包裹的次数
+	}
+	colUse := map[string]map[string]*usage{} // table -> col -> usage
+	for _, p := range e.model.Predicates {
+		if !e.tableExists(p.Table) {
+			continue // 动态/无法确定表名的引用跳过，避免误报
+		}
+		if colUse[p.Table] == nil {
+			colUse[p.Table] = map[string]*usage{}
+		}
+		u := colUse[p.Table][p.Column]
+		if u == nil {
+			u = &usage{}
+			colUse[p.Table][p.Column] = u
+		}
+		u.hits++
+		if predicateServed(e.model.servingIndexes(p.Table), p, eq) {
+			continue
+		}
+		if p.Func != "" {
+			u.fnN++
+		} else if u.plainN == 0 {
+			u.unserved, u.plainN = p, 1
+		} else {
+			u.plainN++
+		}
+	}
+	for table, cols := range colUse {
+		for col, u := range cols {
+			if u.hits < 2 {
 				continue // 偶发过滤不提示
 			}
-			if !indexCovers(e.model.Indexes, table, col) {
-				e.add("ARCH023", fmt.Sprintf("表 %s 过滤/连接列 %s 出现 %d 次但无索引", table, col, n),
-					schemaRuleIndex["ARCH023"].Advice, []string{table}, nil,
-					map[string]any{"table": table, "column": col, "hits": n})
+			if u.plainN == 0 && (u.fnN == 0 || indexSeekableOn(e.model.servingIndexes(table), table, col)) {
+				continue // 每次都能用上索引：不报；列是索引首列、只是被函数包裹：归 ARCH021
+			}
+			// 低区分度列不能直接建议建单列索引，否则与 ARCH018 自相矛盾。
+			advice := schemaRuleIndex["ARCH023"].Advice
+			if lowSelectivityCol(col) {
+				advice = "该列区分度低，不建议单独建索引：把它作为复合索引的非首列，或与高区分度列一起收敛过滤范围。"
+			}
+			if e.hot == nil {
+				e.hot = map[string]bool{}
+			}
+			e.hot[table+"|"+col] = true
+			e.add("ARCH023", fmt.Sprintf("表 %s 过滤/连接列 %s 出现 %d 次但用不上索引", table, col, u.hits),
+				advice, []string{table}, nil,
+				map[string]any{"table": table, "column": col, "hits": u.hits, "predicate": u.unserved.Op})
+		}
+	}
+
+	e.checkCompositeOrder()
+}
+
+// indexSeekableOn 判断某列是否是某个可用于定位的索引的首列。
+func indexSeekableOn(idxs []IndexDef, table, col string) bool {
+	for _, idx := range idxs {
+		if indexSeekable(idx) && strings.EqualFold(idx.Table, table) && len(idx.Columns) > 0 && strings.EqualFold(idx.Columns[0], col) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *schemaEngine) tableExists(table string) bool {
+	_, ok := e.model.Tables[table]
+	return ok
+}
+
+// checkCompositeOrder 实现 ARCH022：同一条语句里，范围列排在等值列之前的复合索引，
+// 等值列无法参与索引定位（应为：等值列在左、范围列在右）。
+func (e *schemaEngine) checkCompositeOrder() {
+	type cols struct{ eq, rng map[string]bool }
+	stmtCols := map[int]map[string]*cols{} // stmt -> table -> cols
+	for _, p := range e.model.Predicates {
+		if p.Func != "" || (!p.Where && !p.Join) || !e.tableExists(p.Table) {
+			continue
+		}
+		if stmtCols[p.Stmt] == nil {
+			stmtCols[p.Stmt] = map[string]*cols{}
+		}
+		c := stmtCols[p.Stmt][p.Table]
+		if c == nil {
+			c = &cols{eq: map[string]bool{}, rng: map[string]bool{}}
+			stmtCols[p.Stmt][p.Table] = c
+		}
+		switch p.Op {
+		case "=", "in":
+			c.eq[p.Column] = true
+		case "<", ">", "<=", ">=", "like", "between":
+			c.rng[p.Column] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, tables := range stmtCols {
+		for table, c := range tables {
+			for _, idx := range e.model.Indexes {
+				if !strings.EqualFold(idx.Table, table) || len(idx.Columns) < 2 || !indexSeekable(idx) {
+					continue
+				}
+				firstEq, firstRange := -1, -1
+				for pos, ic := range idx.Columns {
+					lc := strings.ToLower(ic)
+					if c.eq[lc] && firstEq < 0 {
+						firstEq = pos
+					}
+					if c.rng[lc] && firstRange < 0 {
+						firstRange = pos
+					}
+				}
+				if firstEq < 0 || firstRange < 0 || firstRange >= firstEq {
+					continue
+				}
+				k := table + "\x00" + idx.Name + "\x00" + strings.Join(idx.Columns, ",")
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				e.add("ARCH022", fmt.Sprintf("索引 %s(%s)：范围列 %s 排在等值列 %s 之前，等值列无法参与索引定位",
+					idx.Name, strings.Join(idx.Columns, ","), idx.Columns[firstRange], idx.Columns[firstEq]),
+					schemaRuleIndex["ARCH022"].Advice, []string{table}, []string{idx.SourceFile},
+					map[string]any{"table": table, "index": idx.Name, "columns": idx.Columns,
+						"rangeColumn": idx.Columns[firstRange], "equalityColumn": idx.Columns[firstEq]})
 			}
 		}
 	}
+}
+
+// checkIndexBuilds 实现 ARCH030：把批次里未声明在线方式的建索引语句汇总成一条。
+// 同一文件里「先建表、再建索引」属于初始化脚本，表是空的，不参与统计；
+// 之后（跨文件）追加的索引才作用在存量数据上。
+func (e *schemaEngine) checkIndexBuilds() {
+	var risky []IndexBuild
+	for _, b := range e.model.IndexBuilds {
+		if b.Online || !e.tableExists(b.Table) {
+			continue
+		}
+		freshTable := false
+		for _, src := range e.model.seenCreate[b.Table] {
+			if src.File == b.File {
+				freshTable = true
+			}
+		}
+		if !freshTable {
+			risky = append(risky, b)
+		}
+	}
+	if len(risky) == 0 {
+		return
+	}
+	files := []string{}
+	for _, b := range risky {
+		files = append(files, b.File)
+	}
+	e.add("ARCH030", fmt.Sprintf("本次变更 %d 处建索引未声明在线方式（涉及 %d 个文件），大表上会锁表或阻塞写入",
+		len(risky), len(dedupStrings(files))),
+		schemaRuleIndex["ARCH030"].Advice, nil, dedupStrings(files),
+		map[string]any{"count": len(risky), "files": dedupStrings(files)})
+}
+
+// multiTableAlterThreshold 是 ARCH031「单文件跨多表结构变更」的表数阈值。
+const multiTableAlterThreshold = 3
+
+// checkMultiTableAlterFile 实现 ARCH031：一个文件 ALTER 多张表，失败时回滚粒度过大。
+// 只统计 ALTER：初始化脚本里连续 CREATE 多张表是正常写法。
+func (e *schemaEngine) checkMultiTableAlterFile() {
+	files := []string{}
+	for file := range e.model.AlterTables {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	for _, file := range files {
+		tables := keysOfBool(e.model.AlterTables[file])
+		if len(tables) < multiTableAlterThreshold {
+			continue
+		}
+		shown := tables
+		more := ""
+		if len(shown) > 6 {
+			shown, more = shown[:6], fmt.Sprintf(" 等 %d 张表", len(tables))
+		}
+		e.add("ARCH031", fmt.Sprintf("文件 %s 对 %s%s 做结构变更，回滚粒度过大", file, strings.Join(shown, "、"), more),
+			schemaRuleIndex["ARCH031"].Advice, nil, []string{file},
+			map[string]any{"file": file, "tables": tables, "threshold": multiTableAlterThreshold})
+	}
+}
+
+func keysOfBool(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		if v {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ---------------- 关系完整性 ARCH025–028
@@ -732,8 +1159,13 @@ func (e *schemaEngine) checkRelations() {
 			if refExists(e.model.Refs, name, col) {
 				continue
 			}
-			if !indexCovers(e.model.Indexes, name, col) {
-				e.add("ARCH026", fmt.Sprintf("隐式引用列 %s.%s 无外键也无索引", t.QualifiedName, c.Name),
+			// ARCH023 已经按真实谓词建议过给这一列建索引，不再按命名重复扣分。
+			if e.hot[name+"|"+col] {
+				continue
+			}
+			// 隐式关联列通常出现在 JOIN 等值条件里：只有作为索引首列才用得上。
+			if !indexLeading(e.model.servingIndexes(name), name, col) {
+				e.add("ARCH026", fmt.Sprintf("隐式引用列 %s.%s 无外键，也没有以它开头的索引", t.QualifiedName, c.Name),
 					schemaRuleIndex["ARCH026"].Advice, []string{name}, []string{t.SourceFile},
 					map[string]any{"table": name, "column": col})
 			}
@@ -774,7 +1206,7 @@ func (e *schemaEngine) detectCycleFK() {
 	dfs = func(node string) bool {
 		state[node] = 1
 		for _, next := range graph[node] {
-			if state[next] == 1 {
+			if state[next] == 1 && next != node { // 自引用外键（parent_id → 本表）是树形结构的常规写法，不是循环依赖
 				return true
 			}
 			if state[next] == 0 && dfs(next) {
@@ -831,7 +1263,24 @@ func (e *schemaEngine) checkMigration() {
 
 // ---------------- 去重 / 上限 / 排序 / 建议聚合
 
+// dedupeAndCap 去重、定序并按规则截断。
+// 发现项大多来自 map 遍历，插入顺序本身不确定：先按（严重度、规则、表、消息）
+// 排成全序，再去重和截断，同一份模型每次跑出的结果才可比。
+// 被上限截掉的条数记进 e.truncated，供报告标注「另有 N 条」。
 func (e *schemaEngine) dedupeAndCap(perRule int) {
+	sort.SliceStable(e.findings, func(i, j int) bool {
+		a, b := e.findings[i], e.findings[j]
+		if ri, rj := severityRank[a.Severity], severityRank[b.Severity]; ri != rj {
+			return ri > rj
+		}
+		if a.RuleID != b.RuleID {
+			return a.RuleID < b.RuleID
+		}
+		if s := strings.Compare(strings.Join(a.Tables, ","), strings.Join(b.Tables, ",")); s != 0 {
+			return s < 0
+		}
+		return a.Message < b.Message
+	})
 	seen := map[string]struct{}{}
 	out := make([]SchemaFinding, 0, len(e.findings))
 	count := map[string]int{}
@@ -843,6 +1292,10 @@ func (e *schemaEngine) dedupeAndCap(perRule int) {
 		seen[key] = struct{}{}
 		count[f.RuleID]++
 		if count[f.RuleID] > perRule {
+			if e.truncated == nil {
+				e.truncated = map[string]int{}
+			}
+			e.truncated[f.RuleID]++
 			continue
 		}
 		out = append(out, f)

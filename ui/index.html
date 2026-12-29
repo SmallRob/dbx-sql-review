@@ -464,6 +464,37 @@
   #tab-rules .scroll-y { flex: 1 1 auto; min-height: 160px; max-height: none; }
   a { color: var(--accent); }
   code { font: 12px ui-monospace, Menlo, Consolas, monospace; background: var(--panel); padding: 1px 5px; border-radius: 4px; }
+
+  /* 执行计划：输入折叠区 + 只读计划树。 */
+  .plan-panel { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+  .plan-panel-head { display: flex; align-items: center; gap: 8px; padding: 7px 11px; font-size: 13px; }
+  .plan-panel-head .plan-sum { font-weight: 400; color: var(--muted); font-size: 11px; }
+  #btnTogglePlan.plan-loaded { border-color: var(--accent); color: var(--accent); }
+  .plan-panel-body { padding: 0 11px 10px; }
+  .plan-panel textarea {
+    width: 100%; box-sizing: border-box; min-height: 104px; resize: vertical;
+    font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
+  }
+  .plan-card { border: 1px solid var(--line); border-radius: 9px; margin-bottom: 9px; background: var(--bg); }
+  .plan-card > summary { cursor: pointer; padding: 8px 11px; font-size: 13px; font-weight: 600; }
+  .plan-card > summary::before { content: "▸"; font-size: 10px; margin-right: 6px; color: var(--muted); }
+  .plan-card[open] > summary::before { content: "▾"; }
+  .plan-card .plan-meta { font-weight: 400; color: var(--muted); font-size: 11px; margin-left: 8px; }
+  .plan-body { padding: 0 11px 10px; }
+  .plan-warn { margin: 0 0 7px; color: var(--high); font-size: 12px; }
+  .plan-note { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
+  .plan-tree { font: 12px/1.55 ui-monospace, Menlo, Consolas, monospace; }
+  .plan-node { padding: 3px 0; }
+  .plan-node-head { display: flex; gap: 7px; flex-wrap: wrap; align-items: baseline; }
+  .plan-node-head .op { font-weight: 700; }
+  .plan-node-head .obj { color: var(--accent); }
+  .plan-node-head .num { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .plan-node-head .cost { font-weight: 700; }
+  .plan-node.warm .cost { color: var(--high); }
+  .plan-node.hot .cost { color: var(--critical); }
+  .plan-node-head .pred { color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plan-children { margin-left: 16px; padding-left: 10px; border-left: 1px dashed var(--line); }
+  .plan-empty { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -499,7 +530,39 @@
           <div class="err" id="reviewErr"></div>
           <div class="row" style="margin-bottom:8px">
             <button id="btnPickReviewFile" title="选择本地 .sql 文件并立即评审">从文件打开</button>
-            <span class="hint" id="reviewFileMeta" style="margin:0;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选择文件，也可直接粘贴 SQL</span>
+            <span class="hint" id="reviewFileMeta" style="margin:0;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选择文件，也可直接粘贴 SQL</span>
+            <span class="spacer"></span>
+            <button id="btnTogglePlan" title="载入已捕获的执行计划，做计划形态评审">执行计划（可选）</button>
+          </div>
+          <div class="plan-panel" id="planPanel" hidden>
+            <div class="plan-panel-head">
+              <b>执行计划</b>
+              <span class="plan-sum">ShowPlan XML / MySQL EXPLAIN / PostgreSQL EXPLAIN / SQLite QUERY PLAN</span>
+              <span class="spacer"></span>
+              <button id="btnClosePlan">收起</button>
+            </div>
+            <div class="plan-panel-body">
+              <div class="row" style="margin-bottom:8px">
+                <label class="field" style="flex:0 0 170px">
+                  <select id="planFormat">
+                    <option value="auto">自动识别格式</option>
+                    <option value="xml">SQL Server ShowPlan XML</option>
+                    <option value="json">MySQL EXPLAIN JSON</option>
+                    <option value="table">MySQL EXPLAIN 表格式</option>
+                    <option value="postgres">PostgreSQL EXPLAIN 文本</option>
+                    <option value="text">SQLite QUERY PLAN / 文本</option>
+                    <option value="inferred">无制品，按 SQL 结构推断</option>
+                  </select>
+                </label>
+                <button id="btnPickPlanFile" title="载入已保存的 .xml / .json / .txt 计划文件">载入计划文件</button>
+                <button id="btnClearPlan">清空计划</button>
+                <span class="spacer"></span>
+                <span class="hint" id="planFileMeta" style="margin:0">未载入计划制品</span>
+              </div>
+              <input type="file" id="planFileInput" accept=".xml,.json,.txt,.plan,.sqlplan" hidden />
+              <textarea id="planArtifact" rows="6" spellcheck="false" placeholder="粘贴执行计划原文：SQL Server 的 ShowPlan XML、MySQL 的 EXPLAIN FORMAT=JSON 或表格式输出、PostgreSQL 的 EXPLAIN 文本、SQLite 的 EXPLAIN QUERY PLAN 文本…"></textarea>
+              <p class="hint">制品只在内存解析：插件不连库、不执行 SQL、不落盘、不写入审计。有制品时按制品评审；「按结构推断」只提示结构缺口，不含行数与成本。</p>
+            </div>
           </div>
           <input type="file" id="reviewFileInput" accept=".sql" hidden />
           <textarea id="sql" rows="16" spellcheck="false" placeholder="在此粘贴 SQL，或把 .sql 文件拖进来…"></textarea>
@@ -660,6 +723,17 @@
           <span class="hint" style="margin:0">宽表阈值（ARCH007）</span>
           <input type="number" id="wideTableCols" min="5" max="500" style="width:90px" />
         </div>
+        <div class="row" style="margin-bottom:12px;align-items:center;flex-wrap:wrap;gap:8px">
+          <span class="hint" style="margin:0">执行计划阈值</span>
+          <label class="hint" style="margin:0">扫描行数（SQL045-047）</label>
+          <input type="number" id="planScanRows" min="100" max="1000000000" style="width:110px" />
+          <label class="hint" style="margin:0">单节点成本占比 %（SQL048）</label>
+          <input type="number" id="planCostPct" min="1" max="100" step="1" style="width:80px" />
+          <label class="hint" style="margin:0">行数偏离倍数（SQL049）</label>
+          <input type="number" id="rowSkewRatio" min="2" max="1000" step="1" style="width:80px" />
+          <label class="hint" style="margin:0">连接表数（SQL057）</label>
+          <input type="number" id="joinTables" min="2" max="50" style="width:70px" />
+        </div>
         <div class="tabs-sub" id="ruleCats"></div>
         <div class="scroll-y" id="ruleList"></div>
       </div>
@@ -767,6 +841,19 @@
   });
 
   // ---------------- 评审
+  function refreshPlanButton() {
+    const has = $("planArtifact").value.trim() !== "";
+    const open = !$("planPanel").hidden;
+    $("btnTogglePlan").textContent = open ? "收起执行计划" : has ? "执行计划 · 已载入" : "执行计划（可选）";
+    $("btnTogglePlan").classList.toggle("plan-loaded", has);
+  }
+  function setPlanOpen(open) {
+    $("planPanel").hidden = !open;
+    refreshPlanButton();
+  }
+  $("btnTogglePlan").addEventListener("click", () => setPlanOpen($("planPanel").hidden));
+  $("btnClosePlan").addEventListener("click", () => setPlanOpen(false));
+
   async function doReview() {
     const sql = $("sql").value;
     if (!sql.trim()) { showErr("reviewErr", "请先输入 SQL。"); return; }
@@ -778,6 +865,8 @@
         file: state.reviewFile || "inline.sql",
         migration: $("migration").checked,
         dialect: $("dialect").value,
+        planArtifact: $("planArtifact").value.trim(),
+        planFormat: $("planFormat").value || "auto",
       }, 60000);
       renderResult(r.result, r.reviewId);
     } catch (e) {
@@ -794,6 +883,10 @@
     state.reviewId = null;
     state.reviewFilter = "all";
     $("reviewFileMeta").textContent = "未选择文件，也可直接粘贴 SQL";
+    $("planArtifact").value = "";
+    $("planFormat").value = "auto";
+    $("planFileMeta").textContent = "未载入计划制品";
+    setPlanOpen(false);
     $("btnCopyReview").disabled = true;
     $("btnExportReview").disabled = true;
     showErr("reviewErr", "");
@@ -846,6 +939,40 @@
     const f = e.target.files && e.target.files[0];
     e.target.value = "";
     if (f) loadReviewFile(f);
+  });
+
+  // 计划制品：同样只用 File API 读文本，不调用宿主或数据库接口。
+  async function loadPlanFile(file) {
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      showErr("reviewErr", "计划文件超过 10 MB，请先在本地裁剪到单条语句的计划。");
+      return;
+    }
+    let text = "";
+    try {
+      text = await readFileText(file);
+    } catch (e) {
+      showErr("reviewErr", "计划文件读取失败：" + (e && e.message ? e.message : file.name));
+      return;
+    }
+    $("planArtifact").value = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    $("planFormat").value = "auto";
+    $("planFileMeta").textContent = file.name + " · " + (text.length / 1024).toFixed(1) + " KB";
+    refreshPlanButton();
+    showErr("reviewErr", "");
+    toast("已载入计划文件 " + file.name);
+  }
+  $("btnPickPlanFile").addEventListener("click", () => $("planFileInput").click());
+  $("planFileInput").addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (f) loadPlanFile(f);
+  });
+  $("btnClearPlan").addEventListener("click", () => {
+    $("planArtifact").value = "";
+    $("planFormat").value = "auto";
+    $("planFileMeta").textContent = "未载入计划制品";
+    refreshPlanButton();
   });
 
   const GRADE_COLOR = {
@@ -1029,6 +1156,68 @@
     return html;
   }
 
+  function planNum(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return "—";
+    if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
+    if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+    return String(Math.round(n * 100) / 100);
+  }
+  const PLAN_SOURCE_LABEL = {
+    "showplan-xml": "SQL Server ShowPlan",
+    "explain-json": "MySQL EXPLAIN JSON",
+    "explain-table": "MySQL EXPLAIN 表格式",
+    "explain-text": "PostgreSQL EXPLAIN",
+    "query-plan": "SQLite QUERY PLAN",
+    "inferred": "按 SQL 结构推断",
+  };
+  function planNodeHTML(n) {
+    if (!n) return "";
+    const op = n.physicalOp || n.operator || "Unknown";
+    const obj = n.table ? " " + n.table + (n.index ? " · " + n.index : "") : "";
+    const est = n.estRows != null ? "预估 " + planNum(n.estRows) : "";
+    const act = n.actualRows != null ? "实际 " + planNum(n.actualRows) : "";
+    const thr = Number(n.threads) > 1 ? "并行 " + n.threads + " 线程" : "";
+    const cost = n.costPct != null ? planNum(n.costPct) + "%" : "";
+    const pct = Number(n.costPct);
+    const cls = pct >= 30 ? " hot" : pct >= 15 ? " warm" : "";
+    const pred = n.predicate
+      ? '<span class="pred" title="' + esc(n.predicate) + '">' + esc(String(n.predicate).length > 90 ? String(n.predicate).slice(0, 88) + "…" : n.predicate) + "</span>"
+      : "";
+    const kids = Array.isArray(n.children) && n.children.length
+      ? '<div class="plan-children">' + n.children.map(planNodeHTML).join("") + "</div>"
+      : "";
+    return '<div class="plan-node' + cls + '">' +
+      '<div class="plan-node-head">' +
+        '<span class="op">' + esc(op) + '</span>' +
+        (obj ? '<span class="obj">' + esc(obj) + '</span>' : "") +
+        (est ? '<span class="num">' + esc(est) + '</span>' : "") +
+        (act ? '<span class="num">' + esc(act) + '</span>' : "") +
+        (thr ? '<span class="num">' + esc(thr) + '</span>' : "") +
+        (cost ? '<span class="cost">成本 ' + esc(cost) + '</span>' : "") +
+        pred +
+      '</div>' + kids +
+    '</div>';
+  }
+  function renderPlan(res) {
+    const note = res && res.planNote ? '<p class="plan-note">' + esc(res.planNote) + "</p>" : "";
+    const p = res && res.plan;
+    if (!p) return note;
+    const src = PLAN_SOURCE_LABEL[p.source] || p.source || "执行计划";
+    const meta = [
+      p.type, (p.nodeCount || 0) + " 个节点",
+      p.totalCost != null ? "总成本 " + planNum(p.totalCost) : "",
+      p.hasLimit ? "含 LIMIT/TOP" : "",
+    ].filter(Boolean).join(" · ");
+    const warn = p.truncated ? '<p class="plan-warn">计划过大已截断：只分析与展示前一部分节点。</p>' : "";
+    const roots = Array.isArray(p.roots) && p.roots.length
+      ? p.roots.map((n, i) => (p.roots.length > 1 ? '<div class="plan-note">语句 ' + (i + 1) + "</div>" : "") + planNodeHTML(n)).join("")
+      : '<div class="plan-empty">计划里没有可展示的节点。</div>';
+    return '<details class="plan-card" open><summary>执行计划<span class="plan-meta">' +
+      esc(src) + (meta ? " · " + esc(meta) : "") + '</span></summary>' +
+      '<div class="plan-body">' + warn + note + '<div class="plan-tree">' + roots + "</div></div></details>";
+  }
+
   function renderSuggestedPractices(res) {
     const list = (res && Array.isArray(res.suggestedPractices)) ? res.suggestedPractices : [];
     if (!list.length) return "";
@@ -1055,6 +1244,7 @@
     $("reviewOut").innerHTML =
       renderQualityCard(m, res) +
       note +
+      renderPlan(res) +
       '<div class="review-findings">' +
         '<div class="review-toolbar" id="reviewToolbar"></div>' +
         '<div class="review-list" id="reviewList"></div>' +
@@ -1082,6 +1272,30 @@
     if (Array.isArray(m.dimensions) && m.dimensions.length) {
       lines.push("", "## 六维健康度", "", "| 维度 | 分数 | 命中 |", "|---|---:|---:|");
       m.dimensions.forEach((d) => lines.push("| " + d.label + " | " + (d.applicable === false ? "—" : d.score) + " | " + (d.applicable === false ? "未校验" : (d.hits || 0) + " 项") + " |"));
+    }
+    const plan = res.plan;
+    if (plan || res.planNote) {
+      lines.push("", "## 执行计划", "");
+      if (res.planNote) lines.push("> " + res.planNote, "");
+      if (plan) {
+        const src = PLAN_SOURCE_LABEL[plan.source] || plan.source || "执行计划";
+        lines.push("- 来源：" + src + (plan.type ? " · " + plan.type : "") + " · " + (plan.nodeCount || 0) + " 个节点" +
+          (plan.totalCost != null ? " · 总成本 " + planNum(plan.totalCost) : "") +
+          (plan.truncated ? " · 已截断" : ""));
+        lines.push("");
+        const emit = (n, depth) => {
+          if (!n) return;
+          const bits = [n.physicalOp || n.operator || "Unknown"];
+          if (n.table) bits.push(n.table + (n.index ? " (" + n.index + ")" : ""));
+          if (n.estRows != null) bits.push("预估 " + planNum(n.estRows) + " 行");
+          if (n.actualRows != null) bits.push("实际 " + planNum(n.actualRows) + " 行");
+          if (n.costPct != null) bits.push("成本 " + planNum(n.costPct) + "%");
+          if (n.predicate) bits.push("`" + String(n.predicate).replace(/`/g, "'") + "`");
+          lines.push("  ".repeat(depth) + "- " + bits.join(" · "));
+          (n.children || []).forEach((c) => emit(c, depth + 1));
+        };
+        (plan.roots || []).forEach((n) => emit(n, 0));
+      }
     }
     const findings = Array.isArray(res.findings) ? res.findings : [];
     lines.push("", "## 命中（" + findings.length + "）", "");
@@ -1545,6 +1759,12 @@
       (stats.parseErrors ? '<span class="pill">未解析 ' + esc(stats.parseErrors) + '</span>' : "") +
       '</div></div>');
     out.push('<p class="hint">架构分为跨文件设计评审的独立评分，不计入六维 SQL 质量分；静态词法分析，不连库、不执行 SQL。</p>');
+    if (a.truncated && typeof a.truncated === "object") {
+      const parts = Object.keys(a.truncated).sort().map((k) => k + " 另有 " + a.truncated[k] + " 条");
+      if (parts.length) {
+        out.push('<p class="hint">单规则最多列出 50 条：' + esc(parts.join("，")) + "。</p>");
+      }
+    }
 
     // 严重度筛选
     const filters = ["all", ...ARCH_SEV_ORDER].filter((k) => k === "all" || sevCount[k]);
@@ -1622,6 +1842,11 @@
       state.schemaCfg = data.schema || { enabled: true, wideTableColumns: 50 };
       $("schemaEnabled").checked = state.schemaCfg.enabled !== false;
       $("wideTableCols").value = state.schemaCfg.wideTableColumns || 50;
+      const th = state.config.thresholds || {};
+      $("planScanRows").value = th.planScanRows || 100000;
+      $("planCostPct").value = th.planCostPct || 50;
+      $("rowSkewRatio").value = th.rowSkewRatio || 10;
+      $("joinTables").value = th.joinTables || 5;
       renderRules();
     } catch (e) {
       showErr("rulesErr", "读取规则失败：" + e.message);
@@ -1675,6 +1900,12 @@
       severity[sel.getAttribute("data-sev")] = sel.value;
     });
     const cfg = Object.assign({}, state.config || {}, { disabled: disabled, severity: severity });
+    cfg.thresholds = Object.assign({}, cfg.thresholds || {}, {
+      planScanRows: parseInt($("planScanRows").value, 10) || 100000,
+        planCostPct: parseFloat($("planCostPct").value) || 50,
+      rowSkewRatio: parseFloat($("rowSkewRatio").value) || 10,
+      joinTables: parseInt($("joinTables").value, 10) || 5,
+    });
     const schemaCfg = {
       enabled: $("schemaEnabled").checked,
       wideTableColumns: parseInt($("wideTableCols").value, 10) || 50,

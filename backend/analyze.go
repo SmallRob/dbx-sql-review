@@ -46,6 +46,11 @@ type Result struct {
 	// SuggestedPractices 是与本次命中相关的最佳实践建议（见 practices.go）。
 	// 只在 review/sql 单段评审时填充，批量报告不重复附带以免体积膨胀。
 	SuggestedPractices []Practice `json:"suggestedPractices,omitempty"`
+	// Plan 是本次评审用到的执行计划树（制品解析或结构推断，见 plan.go）。
+	// 只读展示与定位用，不写入审计链、不落盘。
+	Plan *PlanStatement `json:"plan,omitempty"`
+	// PlanNote 说明计划为什么不可用/被截断/只是推断，避免把缺失属性误读成结论。
+	PlanNote string `json:"planNote,omitempty"`
 }
 
 // refresh 在外部往 Findings 里补了命中（例如批量为文件名补 SQL010）之后重算派生字段。
@@ -73,6 +78,13 @@ type AnalyzeOptions struct {
 	// NoUseRequired 关闭「必须写 USE」这条约定。
 	// 通用插件默认关闭它——是否要求 USE 属于项目约定，不是通用 SQL 质量问题。
 	NoUseRequired bool
+	// PlanArtifact 是已捕获的执行计划制品原文（SQL Server ShowPlan XML /
+	// MySQL EXPLAIN FORMAT=JSON / SQLite EXPLAIN QUERY PLAN 文本）。
+	// 只在内存解析，不执行 SQL、不落盘、不进审计。
+	PlanArtifact string
+	// PlanFormat = auto / xml / json / text / inferred。
+	// inferred 表示没有制品时按 SQL 结构推断（只有结构，无行数与成本）。
+	PlanFormat string
 }
 
 type stmtInfo struct {
@@ -103,6 +115,9 @@ type analyzer struct {
 	declaredDB string
 	// dialect 决定哪些规则参与判定。
 	dialect Dialect
+	// plan 是本次展示的执行计划树；planNote 说明不可用/截断/推断口径。
+	plan     *PlanStatement
+	planNote string
 }
 
 // ---------------------------------------------------------------- 入口
@@ -144,6 +159,7 @@ func AnalyzeSQL(sql, file string, cfg RuleConfig, opts AnalyzeOptions) *Result {
 		a.checkStatement(&a.stmts[i])
 	}
 	a.checkDynamic(raw)
+	a.checkPlan()
 	a.emitFileSummaries()
 	a.adjustSQLite()
 	a.adjustConstraintSwap()
@@ -156,6 +172,8 @@ func AnalyzeSQL(sql, file string, cfg RuleConfig, opts AnalyzeOptions) *Result {
 		Findings:   a.finalize(),
 		Dialect:    string(a.dialect),
 		Stats:      CollectStats(raw, a.stmts, tables),
+		Plan:       a.plan,
+		PlanNote:   a.planNote,
 	}
 	if v, d, ok := parseVersionedName(file); ok {
 		res.Version, res.Description = v, d
@@ -1182,9 +1200,11 @@ func classifyDialect(text string, line, idx int, dialect Dialect) stmtInfo {
 	}
 	s.Tables = collectTables(toks)
 	s.HasWhere = hasTopLevel(toks, "WHERE")
-	s.HasLimit = hasTopLevel(toks, "LIMIT")
+	// 分页写法不止 LIMIT：SQL Server 用 TOP / OFFSET…FETCH，PostgreSQL 与 Oracle
+	// 也支持标准的 OFFSET n ROWS FETCH NEXT m ROWS ONLY。
+	s.HasLimit = hasTopLevel(toks, "LIMIT") || hasOffsetPaging(toks) || hasTopLevel(toks, "FETCH")
 	if dialect == DialectSQLServer {
-		s.HasLimit = hasTopLevel(toks, "TOP") || hasTopLevel(toks, "FETCH")
+		s.HasLimit = s.HasLimit || hasTopLevel(toks, "TOP")
 	}
 	if s.HasWhere {
 		s.AlwaysTru = alwaysTrueWhere(toks)
@@ -1270,6 +1290,16 @@ func collectTables(toks []Token) []string {
 		}
 	}
 	return out
+}
+
+// hasOffsetPaging 认 SQL 标准的 OFFSET n ROWS FETCH NEXT m ROWS ONLY 分页；
+// 单独的 OFFSET 不构成完整分页，因此要求同时出现 FETCH / ROWS / LIMIT。
+func hasOffsetPaging(toks []Token) bool {
+	if !hasTopLevel(toks, "OFFSET") {
+		return false
+	}
+	return hasTopLevel(toks, "FETCH") || hasTopLevel(toks, "ROWS") ||
+		hasTopLevel(toks, "ROW") || hasTopLevel(toks, "LIMIT")
 }
 
 func hasTopLevel(toks []Token, word string) bool {

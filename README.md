@@ -32,13 +32,13 @@ has to read every script by hand.
 | No credentials | No host, account, or password is stored — the config holds rule switches and thresholds only |
 | Reproducible builds | The SDK ships inside the repository, so the same binary builds with `GOPROXY=off` |
 
-## Rule set (61 rules)
+## Rule set (69 rules)
 
 | Category | Count | Examples |
 |---|--:|---|
 | Destructive | 12 | `SQL001` DROP table/database · `SQL003` UPDATE/DELETE without WHERE · `SQL073` dynamic EXEC · `SQL087` CASCADE |
 | Migration hygiene | 17 | `SQL010` bad file naming · `SQL014` too many statements per file · `SQL070` unguarded SQL Server DDL · `SQL080` unguarded PostgreSQL DDL |
-| Performance | 12 | `SQL022` `SELECT *` · `SQL023` unfiltered full scan · `SQL071` NOLOCK · `SQL081` index without CONCURRENTLY |
+| Performance | 20 | `SQL022` `SELECT *` · `SQL023` unfiltered full scan · `SQL045` oversized plan scan · `SQL048` dominant operator cost · `SQL057` wide join fan-out · `SQL071` NOLOCK · `SQL081` index without CONCURRENTLY |
 | Schema quality | 16 | `SQL030` table without primary key · `SQL032` float for money · `SQL075` non-Unicode types · `SQL084` SERIAL · `SQL085` JSON instead of JSONB |
 | Sensitive data | 1 | `SQL040` sensitive column names (password/token/id card/phone/bank card…) |
 | Directory consistency | 3 | `SQL050` duplicate version · `SQL051` version gap · `SQL052` identical content under different versions |
@@ -62,14 +62,30 @@ recognizes dollar-quoted function bodies, `::` casts, `ON CONFLICT`, `RETURNING`
 replay guards, `CONCURRENTLY`, column type rewrites, `SET NOT NULL`, `SERIAL`, `JSON`,
 timezone-less timestamps and `CASCADE`. All four dialects remain purely static.
 
+### Execution plan analysis (optional)
+
+The Review tab accepts a **captured** execution-plan artifact and adds eight
+plan-shape rules (`SQL045`–`SQL049` for artifacts, `SQL055`–`SQL057` for
+structure inference), scored together with the static rules:
+
+- Supported artifacts: SQL Server ShowPlan XML, MySQL `EXPLAIN FORMAT=JSON`, MySQL tabular `EXPLAIN` (bordered, tab-separated or `EXPLAIN ANALYZE`), PostgreSQL `EXPLAIN` text (including `ANALYZE` row counts and `loops`) and SQLite `EXPLAIN QUERY PLAN`;
+- the artifact is **parsed in memory only** — no database connection, no SQL execution, no disk write, no audit entry;
+- SQL text inside the artifact is matched back to the reviewed statement; when nothing matches, findings are marked as unbound instead of being pinned to a guessed line;
+- with an artifact the review uses it; without one, choosing "infer from SQL structure" only flags unbounded scans/sorts/join fan-out, with no row counts or cost;
+- a parse failure sets `planNote` and falls back to static rules instead of blocking the review;
+- guard rails: 10 MiB artifact, 5,000 operators per statement, 150,000 XML elements, DTD/ENTITY rejected;
+- thresholds are editable on the Rules tab: 100k scanned rows, 50% operator cost share, 10× estimated/actual row skew, 5 joined tables.
+
 ## Interface
 
-Five tabs:
+Six tabs:
 
 - **Review** — open a `.sql` file, paste SQL, or drop a single file. A quality gauge
   summarizes score/grade/risk, six dimensions show hit counts, and findings can be
   filtered, expanded, copied or located back in the editor. Matched rules also pull
   in **related best practices** at the bottom of the result, with copyable examples.
+  An optional execution-plan artifact renders as a read-only plan tree, and Markdown
+  export includes the plan.
 - **Batch** — drop many scripts at once. The selected-file list shows line counts,
   sizes, deduplication, per-file removal and clear; after review, a compact gauge
   and grade distribution summarize the directory, ready for Markdown export.

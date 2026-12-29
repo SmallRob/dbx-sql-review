@@ -22,7 +22,7 @@ import (
 	dbxpluginsdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
 )
 
-var pluginVersion = "0.3.0"
+var pluginVersion = "0.3.2"
 
 const pluginID = "io.github.smallrob.sql-review"
 
@@ -155,6 +155,8 @@ func (p *plugin) Handle(
 			Dialect:   dialect,
 			// 通用插件不假设「必须写 USE」——那是项目约定，不是通用质量问题。
 			NoUseRequired: true,
+			PlanArtifact:  str("planArtifact"),
+			PlanFormat:    str("planFormat"),
 		}
 		res := AnalyzeSQL(sqlText, file, cfg.Rules, opts)
 		res.withPractices()
@@ -258,7 +260,17 @@ func (p *plugin) Handle(
 		cfg := p.cfg()
 		dialect := NormalizeDialect(str("dialect"))
 		model := BuildSchemaModel(files, dialect)
-		report := RunSchemaReview(model, cfg.Rules, true)
+		// 显式调用：不受批量链路的开关影响，但沿用宽表阈值等配置。
+		sc := cfg.Schema
+		sc.Enabled = true
+		report := RunSchemaReview(model, cfg.Rules, sc)
+		// 与 MCP sql_schema_review 一致落审计：同一份架构评审走哪条入口都留痕。
+		actor := str("actor")
+		if actor == "" {
+			actor = cfg.Actor
+		}
+		subject := auditSubject(files)
+		appendAudit("schema-review", subject, report.Grade, report.Score, len(report.Findings), actor)
 		return map[string]any{"architecture": report, "dialect": string(model.Dialect),
 			"note": "静态词法分析：未连接数据库，不执行被评审的 SQL。"}, nil
 
@@ -329,6 +341,17 @@ func (p *plugin) Handle(
 }
 
 // optionalBool 读取「可能没传」的布尔参数。
+// auditSubject 给审计记录一个可读的评审对象：单文件用文件名，多文件标注数量。
+func auditSubject(files []batchInput) string {
+	if len(files) == 0 {
+		return "unknown"
+	}
+	if len(files) == 1 {
+		return files[0].Path
+	}
+	return fmt.Sprintf("%s 等 %d 个文件", files[0].Path, len(files))
+}
+
 func optionalBool(values map[string]json.RawMessage, key string) (bool, bool) {
 	raw, ok := values[key]
 	if !ok {
@@ -350,6 +373,18 @@ func normalizeRules(rc RuleConfig, fallback RuleConfig) RuleConfig {
 	}
 	if rc.Thresholds.MaxStatements <= 0 {
 		rc.Thresholds.MaxStatements = fallback.Thresholds.MaxStatements
+	}
+	if rc.Thresholds.PlanScanRows <= 0 {
+		rc.Thresholds.PlanScanRows = fallback.Thresholds.PlanScanRows
+	}
+	if rc.Thresholds.PlanCostPct <= 0 {
+		rc.Thresholds.PlanCostPct = fallback.Thresholds.PlanCostPct
+	}
+	if rc.Thresholds.RowSkewRatio <= 0 {
+		rc.Thresholds.RowSkewRatio = fallback.Thresholds.RowSkewRatio
+	}
+	if rc.Thresholds.JoinTables <= 0 {
+		rc.Thresholds.JoinTables = fallback.Thresholds.JoinTables
 	}
 	if rc.Disabled == nil {
 		// nil 表示「没传这个字段」，保留既有配置；不能置空数组，

@@ -17,6 +17,15 @@ type Thresholds struct {
 	MaxStatements int `json:"maxStatements"`
 	// MaxFilesPerBatch 是单批次文件数上限，防止一次上传把内存打满。
 	MaxFilesPerBatch int `json:"maxFilesPerBatch"`
+	// PlanScanRows 是执行计划「大扫描」行数阈值（SQL045/046/047）。
+	PlanScanRows int64 `json:"planScanRows"`
+	// PlanCostPct 是单个计划操作符独占成本占比阈值（SQL048）。
+	// 默认 50：三表等成本连接每个节点约 33%，取 30 会让每条多表查询都命中。
+	PlanCostPct float64 `json:"planCostPct"`
+	// RowSkewRatio 是计划预估/实际行数偏离倍数阈值（SQL049）。
+	RowSkewRatio float64 `json:"rowSkewRatio"`
+	// JoinTables 是结构推断的连接表数阈值（SQL057）。
+	JoinTables int `json:"joinTables"`
 }
 
 // RuleConfig 是规则开关与级别覆盖。
@@ -66,6 +75,10 @@ func defaultConfig() *Config {
 				LargeTableRows:   1000000,
 				MaxStatements:    40,
 				MaxFilesPerBatch: 800,
+				PlanScanRows:     100000,
+				PlanCostPct:      50,
+				RowSkewRatio:     10,
+				JoinTables:       5,
 			},
 		},
 		Schema: SchemaConfig{Enabled: true, WideTableCols: 50},

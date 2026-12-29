@@ -21,6 +21,8 @@ type TableDef struct {
 	Partitioned   bool        `json:"partitioned,omitempty"`
 	SourceFile    string      `json:"sourceFile"`
 	Line          int         `json:"line"`
+	// PrimaryKeyName 是 CONSTRAINT <name> PRIMARY KEY 的约束名，DROP CONSTRAINT 按名移除主键时用。不序列化。
+	PrimaryKeyName string `json:"-"`
 }
 
 // ColumnDef 是一列的定义。
@@ -33,6 +35,8 @@ type ColumnDef struct {
 	Identity      bool   `json:"identity,omitempty"`
 	Default       string `json:"default,omitempty"`
 	Comment       string `json:"comment,omitempty"`
+	Charset       string `json:"charset,omitempty"`
+	Collation     string `json:"collation,omitempty"`
 	Length        int    `json:"length,omitempty"`
 	Precision     int    `json:"precision,omitempty"`
 	Scale         int    `json:"scale,omitempty"`
@@ -60,7 +64,8 @@ type Reference struct {
 	FromColumns string `json:"fromColumns"`
 	ToTable     string `json:"toTable"`
 	ToColumns   string `json:"toColumns"`
-	Kind        string `json:"kind"` // FK / IMPLICIT
+	Kind        string `json:"kind"`           // FK / IMPLICIT
+	Name        string `json:"name,omitempty"` // CONSTRAINT <name> FOREIGN KEY 的约束名
 	OnDelete    string `json:"onDelete,omitempty"`
 	SourceFile  string `json:"sourceFile"`
 	Line        int    `json:"line"`
@@ -82,13 +87,28 @@ type ParseNote struct {
 }
 
 // PredicateUsage 记录一条 DML/SELECT 语句里出现在 WHERE/JOIN/ORDER BY 的列，
-// 供 ARCH023 谓词覆盖缺口判定。
+// 供 ARCH021/022/023 判定索引能否用于定位。
 type PredicateUsage struct {
 	Table  string
 	Column string
 	Where  bool
 	Join   bool
 	Order  bool
+	// Op 是该列上的谓词形态：= / <> / < / > / <= / >= / in / like / between / is / order，空=未能判定。
+	Op string
+	// Func 是 WHERE/JOIN 中包裹该列的函数名（如 DATE、UPPER）；空=未被函数包裹。
+	Func string
+	// Stmt 是所属语句在批次内的序号：复合索引能否用上只取决于同一条语句里的等值条件。
+	Stmt int
+}
+
+// IndexBuild 是一条独立的建索引语句（CREATE INDEX / ALTER … ADD INDEX），供 ARCH030 汇总在线方式。
+type IndexBuild struct {
+	Table  string
+	Name   string
+	File   string
+	Line   int
+	Online bool
 }
 
 // SchemaModel 是整批文件汇总出的逻辑模型。
@@ -103,6 +123,11 @@ type SchemaModel struct {
 
 	// seenCreate 记录表是否已被 CREATE 过，用于 ARCH032 重复定义检测。
 	seenCreate map[string][]ObjectSource `json:"-"`
+	// IndexBuilds / AlterTables 供 ARCH030 / ARCH031 使用；不序列化。
+	IndexBuilds []IndexBuild               `json:"-"`
+	AlterTables map[string]map[string]bool `json:"-"`
+	// stmtSeq 是语句序号发生器，写进 PredicateUsage.Stmt。
+	stmtSeq int
 }
 
 // SchemaFinding 是架构评审的一条命中。
@@ -122,9 +147,10 @@ type SchemaFinding struct {
 // newSchemaModel 初始化模型内部集合。
 func newSchemaModel(d Dialect) *SchemaModel {
 	return &SchemaModel{
-		Dialect:    d,
-		Tables:     map[string]*TableDef{},
-		seenCreate: map[string][]ObjectSource{},
+		Dialect:     d,
+		Tables:      map[string]*TableDef{},
+		seenCreate:  map[string][]ObjectSource{},
+		AlterTables: map[string]map[string]bool{},
 	}
 }
 
@@ -205,6 +231,33 @@ func (t *TableDef) RenameColumn(old, new string) {
 	}
 }
 
+// markPrimaryKeyColumns 把主键清单里的列标成 NOT NULL。表级 PRIMARY KEY(a, b)
+// 与 ALTER … ADD PRIMARY KEY 都不会写列属性，不补这一步，每张表都会多出一条
+// 「主键可空且无默认值」（ARCH013）。
+func (t *TableDef) markPrimaryKeyColumns() {
+	for _, pk := range t.PrimaryKey {
+		if c := t.Column(pk); c != nil {
+			c.Nullable = false
+		}
+	}
+}
+
+// effectiveCharset 取列的字符集：列级优先，其次表级默认。
+func (t *TableDef) effectiveCharset(c *ColumnDef) string {
+	if c != nil && c.Charset != "" {
+		return strings.ToLower(c.Charset)
+	}
+	return strings.ToLower(t.Charset)
+}
+
+// effectiveCollation 取列的排序规则：列级优先，其次表级默认。
+func (t *TableDef) effectiveCollation(c *ColumnDef) string {
+	if c != nil && c.Collation != "" {
+		return strings.ToLower(c.Collation)
+	}
+	return strings.ToLower(t.Collation)
+}
+
 // AddIndex 登记索引。
 func (m *SchemaModel) AddIndex(idx IndexDef) {
 	m.Indexes = append(m.Indexes, idx)
@@ -245,6 +298,187 @@ func (m *SchemaModel) renameTable(oldKey, newKey, qualified string) {
 			m.Refs[i].ToTable = newKey
 		}
 	}
+}
+
+// renameColumnOf 处理 RENAME COLUMN old TO new：同步列、主键、索引列与外键列。
+// 旧列不存在时不做任何事（返回 false），调用方不得退回成「改表名」。
+func (m *SchemaModel) renameColumnOf(table, oldName, newName string) bool {
+	t, ok := m.Tables[table]
+	if !ok || t.Column(oldName) == nil {
+		return false
+	}
+	t.RenameColumn(oldName, newName)
+	for i := range m.Indexes {
+		if !strings.EqualFold(m.Indexes[i].Table, table) {
+			continue
+		}
+		for j, c := range m.Indexes[i].Columns {
+			if strings.EqualFold(c, oldName) {
+				m.Indexes[i].Columns[j] = newName
+			}
+		}
+	}
+	for i := range m.Refs {
+		if strings.EqualFold(m.Refs[i].FromTable, table) {
+			m.Refs[i].FromColumns = replaceNamedColumn(m.Refs[i].FromColumns, oldName, newName)
+		}
+	}
+	return true
+}
+
+// renameIndexOf 处理 RENAME INDEX a TO b（按表 + 旧名定位）。
+func (m *SchemaModel) renameIndexOf(table, oldName, newName string) bool {
+	renamed := false
+	for i := range m.Indexes {
+		if !strings.EqualFold(m.Indexes[i].Table, table) || !strings.EqualFold(m.Indexes[i].Name, oldName) {
+			continue
+		}
+		m.Indexes[i].Name = strings.ToLower(newName)
+		renamed = true
+		for j := range m.ObjectSrc {
+			if m.ObjectSrc[j].Kind == "index" && strings.EqualFold(m.ObjectSrc[j].Name, oldName) &&
+				m.ObjectSrc[j].File == m.Indexes[i].SourceFile && m.ObjectSrc[j].Line == m.Indexes[i].Line {
+				m.ObjectSrc[j].Name = m.Indexes[i].Name
+			}
+		}
+	}
+	return renamed
+}
+
+// dropIndex 按表（空=任意表）与索引名移除索引。调用方保证 name 非空。
+func (m *SchemaModel) dropIndex(table, name string) {
+	out := m.Indexes[:0]
+	for _, idx := range m.Indexes {
+		if (table == "" || strings.EqualFold(idx.Table, table)) && strings.EqualFold(idx.Name, name) {
+			continue
+		}
+		out = append(out, idx)
+	}
+	m.Indexes = out
+}
+
+// dropConstraint 按约束名移除外键、同名唯一索引与主键（PG / SQL Server 的 DROP CONSTRAINT）。
+func (m *SchemaModel) dropConstraint(table, name string) {
+	refs := m.Refs[:0]
+	for _, r := range m.Refs {
+		if strings.EqualFold(r.FromTable, table) && strings.EqualFold(r.Name, name) {
+			continue
+		}
+		refs = append(refs, r)
+	}
+	m.Refs = refs
+	m.dropIndex(table, name)
+	if t := m.Tables[table]; t != nil && strings.EqualFold(t.PrimaryKeyName, name) {
+		t.PrimaryKey, t.PrimaryKeyName = nil, ""
+	}
+}
+
+// dropColumn 移除列，并同步主键、包含该列的索引与以该列为外键列的关系
+// （MySQL 删列时会一并删除只含该列的索引）。
+func (m *SchemaModel) dropColumn(table, name string) {
+	t, ok := m.Tables[table]
+	if !ok {
+		return
+	}
+	cols := t.Columns[:0]
+	for _, c := range t.Columns {
+		if !strings.EqualFold(c.Name, name) {
+			cols = append(cols, c)
+		}
+	}
+	t.Columns = cols
+	if pkMember(t, name) {
+		pk := []string{}
+		for _, p := range t.PrimaryKey {
+			if !strings.EqualFold(p, name) {
+				pk = append(pk, p)
+			}
+		}
+		t.PrimaryKey = pk
+	}
+	idx := m.Indexes[:0]
+	for _, ix := range m.Indexes {
+		if strings.EqualFold(ix.Table, table) && columnInList(ix.Columns, name) {
+			rest := []string{}
+			for _, c := range ix.Columns {
+				if !strings.EqualFold(c, name) {
+					rest = append(rest, c)
+				}
+			}
+			if len(rest) == 0 {
+				continue
+			}
+			ix.Columns = rest
+		}
+		idx = append(idx, ix)
+	}
+	m.Indexes = idx
+	refs := m.Refs[:0]
+	for _, r := range m.Refs {
+		if strings.EqualFold(r.FromTable, table) && columnInList(strings.Split(r.FromColumns, ","), name) {
+			continue
+		}
+		refs = append(refs, r)
+	}
+	m.Refs = refs
+}
+
+// dropTable 移除表及其索引、外键；同名表之后再建不算 ARCH032 重复定义。
+func (m *SchemaModel) dropTable(table string) {
+	delete(m.Tables, table)
+	idx := m.Indexes[:0]
+	for _, ix := range m.Indexes {
+		if !strings.EqualFold(ix.Table, table) {
+			idx = append(idx, ix)
+		}
+	}
+	m.Indexes = idx
+	refs := m.Refs[:0]
+	for _, r := range m.Refs {
+		if !strings.EqualFold(r.FromTable, table) && !strings.EqualFold(r.ToTable, table) {
+			refs = append(refs, r)
+		}
+	}
+	m.Refs = refs
+	m.seenCreate[table] = nil
+}
+
+// noteAlterTable 记录「某文件对某表做了 ALTER」，供 ARCH031 判断单文件的回滚粒度。
+func (m *SchemaModel) noteAlterTable(file, table string) {
+	if m.AlterTables[file] == nil {
+		m.AlterTables[file] = map[string]bool{}
+	}
+	m.AlterTables[file][table] = true
+}
+
+func replaceNamedColumn(colsCSV, oldName, newName string) string {
+	parts := strings.Split(colsCSV, ",")
+	for i, p := range parts {
+		if strings.EqualFold(strings.TrimSpace(p), oldName) {
+			parts[i] = newName
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func columnInList(cols []string, name string) bool {
+	for _, c := range cols {
+		if strings.EqualFold(strings.TrimSpace(c), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// servingIndexes 返回某张表可用于定位的索引：显式索引，外加主键。
+// 主键本身就是索引，但不在 Indexes 里；不补上的话，按主键过滤会被误判成「用不上索引」。
+func (m *SchemaModel) servingIndexes(table string) []IndexDef {
+	out := m.indexesOf(table)
+	if t, ok := m.Tables[table]; ok && len(t.PrimaryKey) > 0 {
+		out = append(out, IndexDef{Name: "PRIMARY", Table: table, Columns: t.PrimaryKey,
+			Unique: true, Kind: "BTREE", SourceFile: t.SourceFile, Line: t.Line})
+	}
+	return out
 }
 
 // TablesOf 收集某表在模型里的索引。
