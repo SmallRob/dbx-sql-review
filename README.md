@@ -28,8 +28,8 @@ has to read every script by hand.
 |---|---|
 | Never connects to a database | The backend has no `database/sql` import, no driver, and no connection fields anywhere |
 | Never executes reviewed SQL | Lexical analysis only (tokenize + rule matching); there is no code path that executes a statement |
-| No network access | The sidecar makes no outbound request and requests no host permission |
-| No credentials | No host, account, or password is stored — the config holds rule switches and thresholds only |
+| No network by default | The sidecar makes no outbound request unless you click AI interpret / optimize / ask / test; only then it calls the OpenAI-compatible endpoint configured in AI settings. No telemetry |
+| No database credentials | No host, account, or password is stored — the config holds rule switches and thresholds only. An optional AI API key lives in page memory or the `DEEPSEEK_API_KEY` environment variable by default; it is written to the plugin data directory (0600) only when explicitly requested |
 | Reproducible builds | The SDK ships inside the repository, so the same binary builds with `GOPROXY=off` |
 
 ## Rule set (72 rules)
@@ -110,7 +110,7 @@ that is cross-linked to the review rules via `ruleIds`. During a single review,
 
 ## Built-in AI / MCP tools
 
-`external_tools` and `ai_tools` are enabled, exposing five read-only tools to DBX's
+`external_tools` and `ai_tools` are enabled, exposing six read-only tools to DBX's
 built-in agent and MCP clients:
 
 - `sql_review` — review SQL and return findings plus a `reviewId` and related best
@@ -121,11 +121,43 @@ built-in agent and MCP clients:
   reviewable patches (`changed=false`; no unproven automatic rewrite);
 - `sql_rules` — list the rule catalog, optionally filtered by dialect;
 - `sql_best_practices` — list the best-practice catalog by dialect/category, or pass
-  `sql` to get only the practices relevant to that SQL's hits.
+  `sql` to get only the practices relevant to that SQL's hits;
+- `sql_schema_review` — cross-file architecture review over a virtual data dictionary
+  and the ARCH rule set.
+
+### Why built-in AI could not call the tools before
+
+DBX only exposes plugin tools for a plugin connection that is **open and attached to
+the current conversation**. Before v0.3.2 the plugin only had a workbench and no
+connection provider, so there was no connection to open or attach — even with the
+Plugin Center AI toggle on and a restart, the model never saw `sql_review`.
+
+v0.3.2 adds a credential-free **"SQL Review 工作区" connection**:
+
+1. Create a connection in DBX with type "SQL Review 工作区";
+2. Open it and keep it open;
+3. Switch the DBX AI assistant to **Agent mode** (Ask mode does not load plugin tools), and attach that open connection in its plugin tools control (or target the conversation at that connection);
+4. The agent can now call the six read-only tools.
+
+### Calling AI directly inside the plugin
+
+Without configuring DBX's global AI, use **AI 解读 / 优化建议 / 追问** on the review
+result card:
+
+- Configure an OpenAI-compatible Base URL (default `https://api.deepseek.com/v1`),
+  model (default `deepseek-chat`) and API key in AI settings;
+- Key sources: memory-only for the current page session (default, not persisted),
+  explicitly saved to the plugin data directory (0600), or read from the sidecar
+  environment variable `DEEPSEEK_API_KEY` (not persisted);
+- The current SQL and deterministic review summary are sent to the configured
+  endpoint only when a button is clicked; successful calls append an `ai-review`
+  audit entry (file, level, risk score, finding count — no SQL, no key);
+- With no key configured the plugin stays fully offline. Neither in-plugin AI nor
+  the MCP tools connect to a database or execute the reviewed SQL.
 
 The last 32 single reviews are kept in sidecar memory only. The original SQL never
-enters the review-result response and is not written to disk. All tools preserve
-the no-database, no-network, no-SQL-execution guarantee.
+enters the review-result response and is not written to disk. MCP tools themselves
+keep the no-database, no-network, no-SQL-execution guarantee.
 
 ## How the report reads
 
@@ -180,6 +212,9 @@ See [docs/store-submission.md](docs/store-submission.md).
   large a table is. `SQL020`/`SQL021` therefore flag every structural ALTER rather
   than only "large table" ones — a deliberate trade: an extra prompt beats a
   conclusion based on a guess.
+- **AI text is not a rule verdict.** In-plugin AI receives the deterministic finding
+  summary and current SQL; model output is advisory and may be wrong. Treat `SQLxxx`
+  findings and server-side static analysis as authoritative.
 - **The audit trail is not authentication.** Records are kept in an append-only hash
   chain, which proves a record was not edited after the fact, but **not** who wrote
   it — the reviewer name is self-declared and unverified.

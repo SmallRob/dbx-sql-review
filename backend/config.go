@@ -151,6 +151,15 @@ func loadConfigLocked() *Config {
 	if c.Rules.Thresholds.JoinTables <= 0 {
 		c.Rules.Thresholds.JoinTables = def.Rules.Thresholds.JoinTables
 	}
+	if c.Rules.Thresholds.PlanScanRows <= 0 {
+		c.Rules.Thresholds.PlanScanRows = def.Rules.Thresholds.PlanScanRows
+	}
+	if c.Rules.Thresholds.PlanCostPct <= 0 {
+		c.Rules.Thresholds.PlanCostPct = def.Rules.Thresholds.PlanCostPct
+	}
+	if c.Rules.Thresholds.RowSkewRatio <= 0 {
+		c.Rules.Thresholds.RowSkewRatio = def.Rules.Thresholds.RowSkewRatio
+	}
 	if c.Schema.WideTableCols <= 0 {
 		c.Schema.WideTableCols = def.Schema.WideTableCols
 	}

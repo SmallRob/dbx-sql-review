@@ -5,7 +5,7 @@
   "name": "SQL Review",
   "version": "0.3.2",
   "publisher": "smallrob",
-  "description": "静态 SQL 评审台：规则化评审破坏性变更、迁移规范、性能与结构质量；附按方言组织的最佳实践库，评审时联动推荐优化建议；v0.3.0 提供独立的跨文件架构评审页，v0.3.1 支持载入已捕获的执行计划（ShowPlan / EXPLAIN）做计划形态评审，v0.3.2 把计划入口移到评审页顶部并支持 PostgreSQL 文本计划。不连库、不执行 SQL。",
+  "description": "静态 SQL 评审台：规则化评审破坏性变更、迁移规范、性能（含慢查询形态与执行计划）与结构质量；附按方言组织的最佳实践库与跨文件架构评审。v0.3.2 新增插件内 AI 解读/优化（支持 DeepSeek 等 OpenAI 兼容模型，可选配置），并新增「SQL Review 工作区」连接，让 DBX 内置 AI 助手可实际调用 6 个只读评审工具。不连数据库、不执行 SQL。",
   "icon": "assets/plugin.svg",
   "source": "https://github.com/SmallRob/dbx-sql-review",
   "homepage": "https://github.com/SmallRob/dbx-sql-review",
@@ -26,6 +26,32 @@
     }
   },
   "contributions": [
+    {
+      "type": "connection-provider",
+      "id": "io.github.smallrob.sql-review.connection",
+      "label": "SQL Review 工作区",
+      "icon": "assets/plugin.svg",
+      "database_type": "sql_review",
+      "description": "无需数据库地址与账号的评审工作区连接。打开并保持此连接、在 AI 助手中附加后，DBX 内置 AI 可调用 SQL 评审的 6 个只读工具。",
+      "workbench": "io.github.smallrob.sql-review.workbench",
+      "capabilities": [
+        "test",
+        "connect",
+        "disconnect"
+      ],
+      "fields": [
+        {
+          "key": "display_name",
+          "label": "连接名称",
+          "type": "text",
+          "binding": "name",
+          "required": true,
+          "default": "SQL Review 工作区",
+          "placeholder": "SQL Review 工作区",
+          "description": "仅用于在连接列表中识别此评审工作区；不需要填写数据库地址或账号密码。"
+        }
+      ]
+    },
     {
       "type": "workbench",
       "id": "io.github.smallrob.sql-review.workbench",
@@ -84,7 +110,7 @@
     {
       "type": "mcp",
       "id": "io.github.smallrob.sql-review.mcp",
-      "description": "把只读的静态 SQL 评审、结果读取、优化建议、规则清单、最佳实践库与跨文件架构评审暴露给 MCP 客户端和内置 AI。六个工具全部为 read，支持 MySQL、SQLite、SQL Server 与 PostgreSQL，不连接数据库、不执行被评审的 SQL。",
+      "description": "把只读的静态 SQL 评审、结果读取、优化建议、规则清单、最佳实践库与跨文件架构评审暴露给 MCP 客户端和内置 AI。六个工具全部为 read，支持 MySQL、SQLite、SQL Server 与 PostgreSQL，不连接数据库、不执行被评审的 SQL。内置 AI 仅在「SQL Review 工作区」连接打开并附加到会话时可用。",
       "external_tools": true,
       "ai_tools": true,
       "toolsets": [
@@ -125,8 +151,12 @@
   "localizations": {
     "zh-CN": {
       "name": "SQL 评审台",
-      "description": "静态 SQL 评审台：规则化评审破坏性变更、迁移规范、性能与结构质量；附按方言组织的最佳实践库，评审时联动推荐优化建议；可载入执行计划制品做计划形态评审。不连库、不执行 SQL。",
+      "description": "静态 SQL 评审台：规则化评审破坏性变更、迁移规范、性能（含慢查询形态与执行计划）与结构质量；附按方言组织的最佳实践库与跨文件架构评审。支持插件内 AI 解读/优化（可选配置 DeepSeek 等 OpenAI 兼容模型），并提供「SQL Review 工作区」连接供 DBX 内置 AI 调用只读评审工具。不连数据库、不执行 SQL。",
       "contributions": {
+        "io.github.smallrob.sql-review.connection": {
+          "label": "SQL Review 工作区",
+          "description": "无需数据库地址与账号的评审工作区连接。打开并保持此连接、在 AI 助手中附加后，DBX 内置 AI 可调用 SQL 评审的 6 个只读工具。"
+        },
         "io.github.smallrob.sql-review.workbench": {
           "label": "SQL 评审台",
           "description": "评审单段 SQL 或整个迁移目录，输出逐条命中与质量画像。"

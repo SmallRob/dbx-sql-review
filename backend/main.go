@@ -27,16 +27,16 @@ var pluginVersion = "0.3.2"
 const pluginID = "io.github.smallrob.sql-review"
 
 type plugin struct {
-	mu      sync.Mutex
-	batches *batchStore
-	reviews *reviewStore
+	mu          sync.Mutex
+	batches     *batchStore
+	reviews     *reviewStore
+	connections map[string]bool
 }
 
 func main() {
-	p := &plugin{batches: newBatchStore(), reviews: newReviewStore()}
 	server := dbxpluginsdk.NewServer(
-		dbxpluginsdk.Metadata{ID: pluginID, Version: pluginVersion, Capabilities: []string{}},
-		p,
+		dbxpluginsdk.Metadata{ID: pluginID, Version: pluginVersion, Capabilities: []string{"connections"}},
+		newPlugin(),
 	)
 	if err := server.Serve(); err != nil {
 		fmt.Fprintf(os.Stderr, "sidecar 退出: %v\n", err)
@@ -44,18 +44,25 @@ func main() {
 	}
 }
 
+func newPlugin() *plugin {
+	return &plugin{batches: newBatchStore(), reviews: newReviewStore(), connections: map[string]bool{}}
+}
+
 func (p *plugin) cfg() *Config { return loadConfig() }
 
 // Handle 路由表。
 //
-// 方法清单（全部为本地静态分析，无 DB、无网络）：
+// 方法清单（静态分析不连库、不执行 SQL；仅 ai/* 在用户触发时访问所配置的模型端点）：
 //
 //	ping                 健康检查
+//	connection/test|connect|disconnect  评审工作区连接生命周期（供内置 AI 工具附加）
 //	config/get|save      评审配置（规则开关/级别/阈值）
 //	rules/get|save       规则清单与开关
 //	review/sql           单段 SQL 评审
 //	batch/begin|add|run|get|file|export   目录批量评审
 //	audit/list|verify    评审记录（哈希链）
+//	ai/config/get|save   内置 AI 解读的模型配置（Key 可选存插件数据目录或读环境变量）
+//	ai/test|review       插件内直接调用 OpenAI 兼容模型做解读/优化
 //	mcp/tools|call       暴露给 AI 的只读工具
 func (p *plugin) Handle(
 	_ dbxpluginsdk.RequestContext,
@@ -84,8 +91,59 @@ func (p *plugin) Handle(
 
 	switch method {
 	case "ping", "dbx-sql-review/ping":
+		connID := str("connectionId")
+		active := false
+		if connID != "" {
+			p.mu.Lock()
+			active = p.connections[connID]
+			p.mu.Unlock()
+		}
 		return map[string]any{"ok": true, "version": pluginVersion,
-			"rules": len(ruleCatalog), "practices": len(practiceCatalog)}, nil
+			"rules": len(ruleCatalog), "practices": len(practiceCatalog),
+			"connectionBound": connID != "", "connectionActive": active}, nil
+
+	// ---- 连接生命周期：SQL Review 工作区没有数据库端点，仅作为内置 AI 工具的挂载连接。
+	case "connection/test", "connection/connect":
+		connID := requestConnectionID(values, str)
+		if method == "connection/connect" {
+			if connID == "" {
+				return nil, dbxpluginsdk.NewError(-32602, "缺少连接 ID")
+			}
+			p.mu.Lock()
+			p.connections[connID] = true
+			p.mu.Unlock()
+		}
+		result := map[string]any{
+			"success": true,
+			"message": "SQL Review 工作区已就绪：连接保持打开并在 AI 助手中附加后，可使用 6 个只读评审工具。",
+		}
+		if connID != "" {
+			result["connectionId"] = connID
+		}
+		return result, nil
+
+	case "connection/disconnect":
+		if connID := requestConnectionID(values, str); connID != "" {
+			p.mu.Lock()
+			delete(p.connections, connID)
+			p.mu.Unlock()
+		}
+		return map[string]any{"success": true, "ok": true, "message": "SQL Review 工作区已断开"}, nil
+
+	case "connection/action":
+		return map[string]any{"success": true, "message": "SQL Review 工作区无需刷新"}, nil
+
+	case "ai/config/get":
+		return handleAIConfigGet(), nil
+
+	case "ai/config/save":
+		return handleAIConfigSave(values)
+
+	case "ai/test":
+		return handleAITest(values)
+
+	case "ai/review":
+		return handleAIReview(p, values)
 
 	case "config/get":
 		return p.cfg().publicConfig(), nil
@@ -340,6 +398,22 @@ func (p *plugin) Handle(
 	return nil, dbxpluginsdk.MethodNotFound(method)
 }
 
+// requestConnectionID 从生命周期 payload 的 connection.id 或工作台请求的 connectionId 取连接标识。
+func requestConnectionID(values map[string]json.RawMessage, str func(string) string) string {
+	if id := str("connectionId"); id != "" {
+		return id
+	}
+	if raw, ok := values["connection"]; ok {
+		var conn struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &conn); err == nil {
+			return conn.ID
+		}
+	}
+	return ""
+}
+
 // optionalBool 读取「可能没传」的布尔参数。
 // auditSubject 给审计记录一个可读的评审对象：单文件用文件名，多文件标注数量。
 func auditSubject(files []batchInput) string {
@@ -374,7 +448,7 @@ func normalizeRules(rc RuleConfig, fallback RuleConfig) RuleConfig {
 	if rc.Thresholds.MaxStatements <= 0 {
 		rc.Thresholds.MaxStatements = fallback.Thresholds.MaxStatements
 	}
-if rc.Thresholds.DeepPageOffset <= 0 {
+	if rc.Thresholds.DeepPageOffset <= 0 {
 		rc.Thresholds.DeepPageOffset = fallback.Thresholds.DeepPageOffset
 	}
 	if rc.Thresholds.InListSize <= 0 {

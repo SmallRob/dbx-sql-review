@@ -495,6 +495,54 @@
   .plan-node-head .pred { color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .plan-children { margin-left: 16px; padding-left: 10px; border-left: 1px dashed var(--line); }
   .plan-empty { color: var(--muted); font-size: 12px; }
+
+  /* 内置 AI 解读：结果区下方的可折叠面板 + 设置弹窗。 */
+  input[type="password"] {
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--bg); width: 100%; color: inherit; font: inherit;
+  }
+  .card-head button.ai-primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .ai-panel {
+    flex: 0 0 auto; max-height: 48%; display: flex; flex-direction: column;
+    border-top: 1px solid var(--line); background: var(--panel);
+  }
+  .ai-panel-head { display: flex; align-items: center; gap: 8px; padding: 8px 14px; flex: 0 0 auto; }
+  .ai-panel-head b { font-size: 13px; }
+  .ai-meta { font-size: 11px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ai-panel-head button { padding: 3px 9px; font-size: 11px; }
+  .ai-output {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px 14px 10px;
+    font-size: 13px; line-height: 1.65;
+  }
+  .ai-output h4 { margin: 12px 0 5px; font-size: 13px; }
+  .ai-output p { margin: 6px 0; }
+  .ai-output ul, .ai-output ol { margin: 6px 0; padding-left: 22px; }
+  .ai-output pre.ai-code {
+    margin: 8px 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--bg); overflow-x: auto; font: 12px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre;
+  }
+  .ai-output code { font: 12px ui-monospace, Menlo, Consolas, monospace; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+  .ai-output pre.ai-code code { background: none; padding: 0; }
+  .ai-output.ai-error { color: var(--bad-fg); }
+  .ai-loading { color: var(--muted); padding: 8px 0; }
+  .ai-ask-row { display: flex; gap: 8px; padding: 8px 14px; border-top: 1px dashed var(--line); flex: 0 0 auto; }
+  .ai-ask-row input[type="text"] { flex: 1 1 auto; padding: 5px 9px; font-size: 12px; }
+  .ai-ask-row button { padding: 4px 11px; font-size: 12px; }
+  .ai-disclaimer { margin: 0; padding: 0 14px 9px; font-size: 11px; flex: 0 0 auto; }
+  details.ai-help { margin-top: 10px; font-size: 12px; color: var(--muted); }
+  details.ai-help summary { cursor: pointer; color: var(--fg); font-weight: 500; }
+  details.ai-help ol { margin: 6px 0 0; padding-left: 20px; line-height: 1.7; }
+  dialog.ai-dialog {
+    width: min(560px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; background: var(--bg); color: var(--fg);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, .28);
+  }
+  dialog.ai-dialog::backdrop { background: rgba(15, 23, 42, .45); }
+  dialog.ai-dialog h3 { margin: 0 0 6px; font-size: 15px; }
+  dialog.ai-dialog .cfg-form { display: grid; gap: 10px; margin-top: 10px; }
+  dialog.ai-dialog label.field input { font-size: 13px; }
+  dialog.ai-dialog .row button { padding: 6px 12px; font-size: 12px; }
+  .ai-key-note { font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .ai-result-meta { margin-top: 5px; font-size: 11px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -587,17 +635,45 @@
             </label>
           </div>
           <p class="hint">纯静态词法分析：支持 MySQL、SQLite、SQL Server 与 PostgreSQL；不连接数据库、不执行被评审的 SQL。字符串字面量在报告中会被替换为 <code>?</code>。</p>
+          <details class="ai-help" id="aiHelp">
+            <summary>如何让 DBX 内置 AI 助手调用 SQL 评审工具？（6 个只读工具）</summary>
+            <ol>
+              <li>在 DBX 的连接页新建连接，类型选择 <b>SQL Review 工作区</b>（无需数据库地址或账号），然后<b>打开并保持该连接</b>。</li>
+              <li>在 DBX AI 助手中选择 <b>Agent 模式</b>（Ask 模式不会加载插件工具），在输入框的<b>插件工具</b>里附加这个已打开的连接（或把会话目标切到该连接）。</li>
+              <li>直接让 AI 评审/优化 SQL，它会调用 <code>sql_review</code>、<code>sql_optimize</code>、<code>sql_rules</code> 等工具。</li>
+            </ol>
+            <p class="hint" style="margin-top:4px">只在插件中心打开 AI 工具开关、却没有打开并附加连接时，DBX 不会把插件工具发给模型。也可以直接用右侧的「AI 解读」，无需离开插件。</p>
+          </details>
         </div>
       </div>
 
       <div class="card">
         <header class="card-head">
           <h2>评审结果</h2>
+          <button id="btnAISettings" title="配置插件内 AI 解读使用的模型（DeepSeek 等 OpenAI 兼容服务）">AI 设置</button>
+          <button id="btnAIInterpret" class="ai-primary" disabled title="用你配置的模型解读本次评审并给出优化建议">AI 解读</button>
+          <button id="btnAIOptimize" disabled title="让 AI 给出可直接采用的 SQL 改写建议">优化建议</button>
           <button id="btnCopyReview" disabled title="复制本次评审摘要">复制摘要</button>
           <button id="btnExportReview" disabled title="导出本次评审 Markdown">导出</button>
         </header>
         <div class="card-body" id="reviewOut">
           <div class="empty">还没有评审结果。</div>
+        </div>
+        <div class="ai-panel" id="aiPanel" hidden>
+          <div class="ai-panel-head">
+            <b>AI 解读</b>
+            <span class="ai-meta" id="aiMeta"></span>
+            <span class="spacer"></span>
+            <button id="btnAIRetry" title="用当前模式重新生成">重新生成</button>
+            <button id="btnAICopy" title="复制 AI 输出">复制</button>
+            <button id="btnAIClosePanel" title="收起 AI 输出">收起</button>
+          </div>
+          <div class="ai-output" id="aiOutput"></div>
+          <div class="ai-ask-row" id="aiAskRow">
+            <input id="aiQuestion" type="text" placeholder="可选：继续追问，例如「这条 UPDATE 怎么改成分批？」" />
+            <button id="btnAIAsk" title="把问题连同本次 SQL 与评审摘要发给 AI">追问</button>
+          </div>
+          <p class="hint ai-disclaimer">AI 建议仅供参考，可能不准确。点击生成时，当前 SQL 与静态评审摘要会发送到你在「AI 设置」中配置的模型服务。</p>
         </div>
       </div>
     </div>
@@ -725,6 +801,10 @@
         </div>
         <div class="row" style="margin-bottom:12px;align-items:center;flex-wrap:wrap;gap:8px">
           <span class="hint" style="margin:0">执行计划阈值</span>
+          <label class="hint" style="margin:0">深分页偏移（SQL028）</label>
+          <input type="number" id="deepPageOffset" min="1" max="100000000" style="width:90px" />
+          <label class="hint" style="margin:0">IN 列表项数（SQL029）</label>
+          <input type="number" id="inListSize" min="2" max="10000" style="width:80px" />
           <label class="hint" style="margin:0">扫描行数（SQL045-047）</label>
           <input type="number" id="planScanRows" min="100" max="1000000000" style="width:110px" />
           <label class="hint" style="margin:0">单节点成本占比 %（SQL048）</label>
@@ -792,6 +872,35 @@
   </section>
 </main>
 
+<dialog id="aiDialog" class="ai-dialog">
+  <h3>插件内 AI 设置</h3>
+  <p class="hint" style="margin:0">用于「AI 解读 / 优化建议 / 追问」。支持 DeepSeek 等任何 OpenAI 兼容的 <code>/chat/completions</code> 服务；不连数据库、不执行 SQL。</p>
+  <div class="cfg-form">
+    <label class="field">Base URL
+      <input type="text" id="aiBaseUrl" spellcheck="false" placeholder="https://api.deepseek.com/v1" />
+    </label>
+    <label class="field">模型
+      <input type="text" id="aiModel" spellcheck="false" placeholder="deepseek-chat" />
+    </label>
+    <label class="field">API Key
+      <input type="password" id="aiApiKey" autocomplete="off" spellcheck="false" placeholder="留空则使用已保存的 Key 或服务端环境变量 DEEPSEEK_API_KEY" />
+    </label>
+    <label class="row" style="gap:6px;font-size:12px">
+      <input type="checkbox" id="aiRememberKey" style="width:16px;height:16px" />
+      <span>把 API Key 保存到插件数据目录（文件权限 0600；共享 DBX 实例建议改用环境变量，不勾选时 Key 只留在当前页面内存）</span>
+    </label>
+    <p class="ai-key-note" id="aiCfgState">正在读取配置…</p>
+    <div class="row">
+      <button id="btnAITest" type="button">测试连接</button>
+      <button id="btnAISave" type="button" class="primary">保存设置</button>
+      <button id="btnAIClearKey" type="button">清除已保存 Key</button>
+      <span class="spacer"></span>
+      <button id="btnAIClose" type="button">关闭</button>
+    </div>
+    <p class="ai-key-note" id="aiCfgMsg"></p>
+  </div>
+</dialog>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -806,6 +915,7 @@
     dupCount: 0,
     practices: [], bpDialect: "", bpCat: "all", bpQuery: "",
     archFilter: "all", archFiles: [], archReport: null, schemaCfg: null,
+    aiConfig: null, aiSessionKey: "", aiMode: "interpret", aiOutputText: "", aiRunning: false,
   };
 
   function invoke(method, params, timeoutMs) {
@@ -858,6 +968,7 @@
     const sql = $("sql").value;
     if (!sql.trim()) { showErr("reviewErr", "请先输入 SQL。"); return; }
     showErr("reviewErr", "");
+    clearAIPanel();
     $("btnReview").disabled = true;
     try {
       const r = await invoke("review/sql", {
@@ -889,6 +1000,9 @@
     setPlanOpen(false);
     $("btnCopyReview").disabled = true;
     $("btnExportReview").disabled = true;
+    $("btnAIInterpret").disabled = true;
+    $("btnAIOptimize").disabled = true;
+    clearAIPanel();
     showErr("reviewErr", "");
     $("reviewOut").innerHTML = '<div class="empty">还没有评审结果。</div>';
   });
@@ -1254,6 +1368,8 @@
     animateQualityGauges();
     $("btnCopyReview").disabled = false;
     $("btnExportReview").disabled = false;
+    $("btnAIInterpret").disabled = false;
+    $("btnAIOptimize").disabled = false;
   }
 
   function reviewMarkdown(res, reviewId) {
@@ -1843,6 +1959,8 @@
       $("schemaEnabled").checked = state.schemaCfg.enabled !== false;
       $("wideTableCols").value = state.schemaCfg.wideTableColumns || 50;
       const th = state.config.thresholds || {};
+      $("deepPageOffset").value = th.deepPageOffset || 1000;
+      $("inListSize").value = th.inListSize || 50;
       $("planScanRows").value = th.planScanRows || 100000;
       $("planCostPct").value = th.planCostPct || 50;
       $("rowSkewRatio").value = th.rowSkewRatio || 10;
@@ -1901,8 +2019,10 @@
     });
     const cfg = Object.assign({}, state.config || {}, { disabled: disabled, severity: severity });
     cfg.thresholds = Object.assign({}, cfg.thresholds || {}, {
+      deepPageOffset: parseInt($("deepPageOffset").value, 10) || 1000,
+      inListSize: parseInt($("inListSize").value, 10) || 50,
       planScanRows: parseInt($("planScanRows").value, 10) || 100000,
-        planCostPct: parseFloat($("planCostPct").value) || 50,
+      planCostPct: parseFloat($("planCostPct").value) || 50,
       rowSkewRatio: parseFloat($("rowSkewRatio").value) || 10,
       joinTables: parseInt($("joinTables").value, 10) || 5,
     });
@@ -2054,6 +2174,244 @@
       }
     }, 100);
   }
+
+  // ---------------- 插件内 AI 解读 / 优化建议
+  // API Key 优先使用当前页面内存里的会话 Key，其次是被显式勾选保存到插件数据目录的 Key，
+  // 再回退到 sidecar 环境变量 DEEPSEEK_API_KEY；不写入 localStorage。
+  function clearAIPanel() {
+    state.aiOutputText = "";
+    state.aiRunning = false;
+    const panel = $("aiPanel");
+    if (!panel) return;
+    panel.hidden = true;
+    const out = $("aiOutput");
+    out.innerHTML = "";
+    out.classList.remove("ai-error");
+    $("aiMeta").textContent = "";
+    $("aiQuestion").value = "";
+  }
+
+  function renderAIMarkdown(text) {
+    const lines = esc(String(text || "")).split(/\r?\n/);
+    const inline = (s) => s
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
+    let html = "", listType = "", inCode = false, codeBuf = [];
+    const closeList = () => { if (listType) { html += listType === "ol" ? "</ol>" : "</ul>"; listType = ""; } };
+    const flushCode = () => { html += '<pre class="ai-code"><code>' + codeBuf.join("\n") + "</code></pre>"; codeBuf = []; };
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^```/.test(trimmed)) {
+        if (inCode) { flushCode(); inCode = false; } else { closeList(); inCode = true; }
+        continue;
+      }
+      if (inCode) { codeBuf.push(line); continue; }
+      if (!trimmed) { closeList(); continue; }
+      let m;
+      if ((m = trimmed.match(/^(#{1,4})\s+(.*)$/))) { closeList(); html += "<h4>" + inline(m[2]) + "</h4>"; continue; }
+      if ((m = trimmed.match(/^[-*•]\s+(.*)$/))) {
+        if (listType !== "ul") { closeList(); html += "<ul>"; listType = "ul"; }
+        html += "<li>" + inline(m[1]) + "</li>"; continue;
+      }
+      if ((m = trimmed.match(/^\d+[.)、]\s*(.*)$/))) {
+        if (listType !== "ol") { closeList(); html += "<ol>"; listType = "ol"; }
+        html += "<li>" + inline(m[1]) + "</li>"; continue;
+      }
+      if ((m = trimmed.match(/^>\s?(.*)$/))) { closeList(); html += '<p style="color:var(--muted)">' + inline(m[1]) + "</p>"; continue; }
+      closeList();
+      html += "<p>" + inline(trimmed) + "</p>";
+    }
+    if (inCode) flushCode();
+    closeList();
+    return html || '<div class="empty">AI 没有返回内容。</div>';
+  }
+
+  async function refreshAIConfig() {
+    try {
+      state.aiConfig = await invoke("ai/config/get");
+    } catch (e) {
+      state.aiConfig = null;
+    }
+    return state.aiConfig;
+  }
+
+  function aiKeyStatusText(cfg) {
+    if (!cfg) return "读取 AI 配置失败";
+    if (state.aiSessionKey) return "当前已输入会话 Key（仅本页面内存有效，刷新即清除）；" + (cfg.hasSavedKey ? "插件数据目录也有已保存 Key" : cfg.envKeyPresent ? "服务端环境变量 Key 可用" : "尚未保存 Key");
+    if (cfg.keySource === "config") return "已保存 Key（插件数据目录，0600）";
+    if (cfg.keySource === "env") return "使用服务端环境变量 DEEPSEEK_API_KEY（不落盘）";
+    return "尚未配置 Key：请填写下方 Key，或设置服务端环境变量 DEEPSEEK_API_KEY";
+  }
+
+  function fillAIDialog(cfg) {
+    if (!cfg) return;
+    $("aiBaseUrl").value = cfg.baseUrl || "https://api.deepseek.com/v1";
+    $("aiModel").value = cfg.model || "deepseek-chat";
+    $("aiCfgState").textContent = aiKeyStatusText(cfg) + (cfg.configWritable === false ? "（当前运行环境没有插件数据目录，设置不会落盘）" : "");
+    $("btnAIClearKey").disabled = !cfg.hasSavedKey;
+  }
+
+  function openAIDialog(msg) {
+    const d = $("aiDialog");
+    $("aiCfgMsg").textContent = msg || "";
+    $("aiApiKey").value = "";
+    $("aiRememberKey").checked = false;
+    $("aiCfgState").textContent = "正在读取配置…";
+    if (typeof d.showModal === "function") { if (!d.open) d.showModal(); } else { d.setAttribute("open", ""); }
+    refreshAIConfig().then(fillAIDialog);
+  }
+
+  function closeAIDialog() {
+    const d = $("aiDialog");
+    if (typeof d.close === "function") { if (d.open) d.close(); } else { d.removeAttribute("open"); }
+  }
+
+  async function saveAISettings() {
+    const baseUrl = $("aiBaseUrl").value.trim();
+    const model = $("aiModel").value.trim();
+    const keyInput = $("aiApiKey").value.trim();
+    const remember = $("aiRememberKey").checked;
+    const payload = { baseUrl, model };
+    if (keyInput) {
+      if (remember) {
+        payload.apiKey = keyInput;
+        state.aiSessionKey = "";
+      } else {
+        state.aiSessionKey = keyInput;
+      }
+    }
+    try {
+      const res = await invoke("ai/config/save", payload, 20000);
+      await refreshAIConfig();
+      $("aiApiKey").value = "";
+      $("aiRememberKey").checked = false;
+      fillAIDialog(res);
+      $("aiCfgMsg").textContent = keyInput && !remember ? "已保存 Base URL/模型；Key 仅保留在当前页面内存，未写入磁盘。" : "AI 设置已保存。";
+    } catch (e) {
+      $("aiCfgMsg").textContent = "保存失败：" + e.message;
+    }
+  }
+
+  async function testAIConnection() {
+    const baseUrl = $("aiBaseUrl").value.trim();
+    const model = $("aiModel").value.trim();
+    const keyInput = $("aiApiKey").value.trim();
+    const payload = { baseUrl, model };
+    const key = keyInput || state.aiSessionKey;
+    if (key) payload.apiKey = key;
+    $("btnAITest").disabled = true;
+    $("aiCfgMsg").textContent = "正在测试连接…";
+    try {
+      const r = await invoke("ai/test", payload, 60000);
+      $("aiCfgMsg").textContent = "连接成功：" + (r.model || model) + " · " + r.latencyMs + " ms · 回复：" + (r.reply || "OK");
+      if (keyInput && !$("aiRememberKey").checked) state.aiSessionKey = keyInput;
+      await refreshAIConfig();
+      $("aiCfgState").textContent = aiKeyStatusText(state.aiConfig);
+    } catch (e) {
+      $("aiCfgMsg").textContent = "连接失败：" + e.message;
+    } finally {
+      $("btnAITest").disabled = false;
+    }
+  }
+
+  async function clearAIKey() {
+    try {
+      await invoke("ai/config/save", { clearKey: true }, 20000);
+      state.aiSessionKey = "";
+      await refreshAIConfig();
+      fillAIDialog(state.aiConfig);
+      $("aiCfgMsg").textContent = "已清除插件数据目录中保存的 Key；环境变量不受影响。";
+    } catch (e) {
+      $("aiCfgMsg").textContent = "清除失败：" + e.message;
+    }
+  }
+
+  function setAIButtonsDisabled(disabled) {
+    ["btnAIInterpret", "btnAIOptimize", "btnAIAsk", "btnAIRetry"].forEach((id) => { if ($(id)) $(id).disabled = disabled; });
+  }
+
+  async function runAI(mode) {
+    if (state.aiRunning) return;
+    if (!$("sql").value.trim()) { showErr("reviewErr", "请先输入 SQL。"); return; }
+    if (mode === "custom" && !$("aiQuestion").value.trim()) { toast("请先输入追问内容"); $("aiQuestion").focus(); return; }
+    if (!state.reviewResult) {
+      await doReview();
+      if (!state.reviewResult) return;
+    }
+    const cfg = await refreshAIConfig();
+    if (!cfg) { toast("读取 AI 配置失败"); return; }
+    if (!cfg.hasKey && !state.aiSessionKey) {
+      openAIDialog("使用 AI 解读前，请先填写 API Key（或在服务端设置环境变量 DEEPSEEK_API_KEY）。");
+      return;
+    }
+    state.aiRunning = true;
+    state.aiMode = mode;
+    state.aiOutputText = "";
+    const out = $("aiOutput");
+    $("aiPanel").hidden = false;
+    out.classList.remove("ai-error");
+    out.innerHTML = '<div class="ai-loading">AI 正在分析（' + esc(cfg.model || "") + '）…通常需要几秒到几十秒。</div>';
+    $("aiMeta").textContent = (mode === "optimize" ? "优化建议" : mode === "custom" ? "追问" : "AI 解读") + " · " + (cfg.model || "");
+    setAIButtonsDisabled(true);
+    try {
+      const params = {
+        sql: $("sql").value,
+        file: state.reviewFile || "inline.sql",
+        migration: $("migration").checked,
+        dialect: $("dialect").value,
+        planArtifact: $("planArtifact").value.trim(),
+        planFormat: $("planFormat").value || "auto",
+        mode,
+        question: mode === "custom" ? $("aiQuestion").value.trim() : "",
+      };
+      if (state.aiSessionKey) params.apiKey = state.aiSessionKey;
+      const r = await invoke("ai/review", params, 190000);
+      state.aiOutputText = r.text || "";
+      out.classList.remove("ai-error");
+      out.innerHTML = renderAIMarkdown(r.text);
+      const u = r.usage || {};
+      const keyLabel = r.keySource === "env" ? "环境变量 Key" : r.keySource === "session" ? "本次会话 Key" : "已保存 Key";
+      $("aiMeta").textContent = [
+        r.mode === "optimize" ? "优化建议" : r.mode === "custom" ? "追问" : "AI 解读",
+        r.model, keyLabel, u.totalTokens ? "tokens " + u.totalTokens : "",
+      ].filter(Boolean).join(" · ");
+      $("aiPanel").hidden = false;
+    } catch (e) {
+      state.aiOutputText = "";
+      out.classList.add("ai-error");
+      out.innerHTML = "<p>AI 调用失败：" + esc(e && e.message ? e.message : String(e)) + "</p>";
+      $("aiPanel").hidden = false;
+    } finally {
+      state.aiRunning = false;
+      setAIButtonsDisabled(false);
+    }
+  }
+
+  $("btnAISettings").addEventListener("click", () => openAIDialog(""));
+  $("btnAIClose").addEventListener("click", closeAIDialog);
+  $("btnAISave").addEventListener("click", saveAISettings);
+  $("btnAITest").addEventListener("click", testAIConnection);
+  $("btnAIClearKey").addEventListener("click", clearAIKey);
+  $("btnAIInterpret").addEventListener("click", () => runAI("interpret"));
+  $("btnAIOptimize").addEventListener("click", () => runAI("optimize"));
+  $("btnAIAsk").addEventListener("click", () => runAI("custom"));
+  $("aiQuestion").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runAI("custom"); } });
+  $("btnAIRetry").addEventListener("click", () => runAI(state.aiMode || "interpret"));
+  $("btnAIClosePanel").addEventListener("click", () => { $("aiPanel").hidden = true; });
+  $("btnAICopy").addEventListener("click", async () => {
+    if (!state.aiOutputText) { toast("还没有可复制的 AI 输出"); return; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(state.aiOutputText);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = state.aiOutputText; document.body.appendChild(ta); ta.select();
+        document.execCommand("copy"); ta.remove();
+      }
+      toast("已复制 AI 输出");
+    } catch (e) { toast("复制失败：" + e.message); }
+  });
 
   // ---------------- boot
   (async function boot() {
